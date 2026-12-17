@@ -55,19 +55,68 @@ Running an AI CLI on your own machine behind Cloudflare Tunnel lets edge Workers
 
 ## Architecture
 
-One-way dependency graph:
+### Package Dependency Graph
 
 ```text
 packages/contracts             Zod wire & admin schemas (browser-safe)
         ▲
 packages/provider-core         ProviderDriver/Instance, Registry, env allowlist, prompt fence, process guard, mock driver
         ▲
-packages/provider-antigravity  Antigravity (`agy`) CLI driver, NDJSON stream parser, doctor script
+packages/provider-antigravity  Antigravity (`agy`) CLI driver, NDJSON stream parser, cache cleanup, doctor script
         ▲
 apps/connector                 Dual-port Hono server (:4310 Tunnel API, :4311 Admin API), SecurityGuard, fail-closed auth, node:sqlite WAL
         ▲
 apps/web                       Vite + React live monitoring dashboard (served on 127.0.0.1:4311 only)
 ```
+
+### Turn Lifecycle & Reconnect Sync
+
+Accepted turns run decoupled from the client HTTP/SSE socket so transient mobile or tunnel drops never lose an answer, while each attributed user (`X-End-User-Id` / hashed `X-End-User-Ip`) is capped at `MAX_SESSIONS_PER_USER` sessions (default `5`, deleting both SQLite rows and `agy`'s on-disk conversation cache):
+
+```mermaid
+sequenceDiagram
+    participant Client as Client App
+    participant API as Tunnel API (:4310)
+    participant JM as JobManager (Live State)
+    participant Runner as Detached Turn Runner
+    participant DB as SQLite (connector.db)
+    participant Agy as agy CLI
+
+    Client->>API: POST /v1/chat/stream (prompt, sessionId?)
+    API->>DB: resolveOrCreateSession (stores actor_key)
+    API->>DB: evictExcessUserSessions (cap = MAX_SESSIONS_PER_USER, skip active)
+    API-->>Agy: (async, ID-scoped) agy conversations clean --yes <evicted_ids>
+    API->>DB: insertSessionTurn (status = 'running', assistant_response = NULL)
+    API->>JM: tryAcquire (AbortController + liveTurn buffer)
+    API->>Runner: start detached turn (DetachedSseRelay)
+    API-->>Client: SSE meta { requestId, sessionId, title? }
+
+    loop Streaming deltas
+        Agy-->>Runner: text delta
+        Runner->>JM: appendLiveResponse(delta)
+        Runner-->>Client: SSE delta (if still connected)
+    end
+
+    Note over Client,API: Connection drops / app backgrounded
+    API-->>Runner: detach SSE relay & close stream (do NOT kill agy)
+    Agy-->>Runner: remaining deltas + done
+    Runner->>DB: updateSessionTurn (full assistantResponse, status = 'success')
+    Runner->>DB: insertRequestLog (status = 'success')
+    Runner->>JM: jobHandle.finish('completed')  [after DB commit]
+
+    Note over Client,API: Client reconnects later
+    Client->>API: GET /v1/sessions/:sessionId
+    API->>DB: getSessionDetail (sessions + session_turns)
+    API->>JM: attachLiveTurnState (inProgress + live partial text if running)
+    API-->>Client: { inProgress: false, turns: [..., { status: 'success', assistantResponse }] }
+```
+
+Key lifecycle invariants:
+
+- **Commit-before-release:** SQLite `session_turns` and `request_logs` are committed before `JobManager` releases the active job slot, so polling `GET /v1/sessions/:sessionId` never hits a gap between `inProgress: true` and the saved answer.
+- **Startup crash recovery:** On boot, `reconcileInterruptedTurns()` flips any leftover `status = 'running'` turns from a crashed/restarted connector process to `aborted`.
+- **Bounded detachment & explicit cancel:** Background turns remain bounded by `MAX_CONCURRENT_JOBS`, one active turn per session (`409 SESSION_BUSY`), `DEFAULT_TURN_TIMEOUT_MS`, `MAX_OUTPUT_CHARS`, `POST /admin/jobs/:id/cancel`, `DELETE /v1/sessions/:sessionId`, and `SecurityGuard.tripCutoff()`.
+- **ID-scoped cache cleanup:** Eviction, TTL pruning, and `DELETE /v1/sessions/:sessionId` call `agy conversations clean --yes <id...>` only with validated `provider_conversation_id`s owned by `OneConnector`, leaving unrelated local `agy` conversations untouched.
 
 ## Security Measures
 
@@ -178,13 +227,14 @@ Optional headers:
 
 ### `GET /v1/sessions/:sessionId`
 
-Retrieves a past session's metadata (including the latest `title` and token totals) and its ordered conversation `turns` (`userPrompt` + clean `assistantResponse`). Strictly scoped to the authenticated `sourceId` (`403` on cross-source access, `404` if not found).
+Retrieves a session's metadata (including the latest `title`, `inProgress` flag, and token totals) and its ordered conversation `turns` (`userPrompt` + clean `assistantResponse`). When a detached turn is still running after an SSE disconnect, `inProgress` is `true` and the latest turn has `status: "running"` with the partial `assistantResponse` buffered so far. Strictly scoped to the authenticated `sourceId` and `X-End-User-Id` (`403` on cross-source/cross-user access, `404` if not found or evicted).
 
 ```json
 {
   "sessionId": "uuid",
   "provider": "antigravity",
   "title": "Cloudflare Tunnel · Zero Trust",
+  "inProgress": false,
   "requestCount": 2,
   "totalInputTokens": 240,
   "totalOutputTokens": 90,
@@ -202,6 +252,14 @@ Retrieves a past session's metadata (including the latest `title` and token tota
 }
 ```
 
+### `DELETE /v1/sessions/:sessionId`
+
+Deletes a session and its `session_turns` from SQLite, cancels any in-progress turn on that session, and removes the corresponding conversation from `agy`'s local cache (`agy conversations clean --yes <id>`). Strictly scoped to the authenticated `sourceId` and `X-End-User-Id` (`403` on mismatch, `404` `SESSION_NOT_FOUND` if already deleted or evicted).
+
+```json
+{ "ok": true, "sessionId": "uuid" }
+```
+
 ### `GET /health`
 
 Strictly passive—never spawns a CLI turn or interactive login. Returns uptime, active job counts, and cached provider status snapshots.
@@ -212,6 +270,7 @@ Strictly passive—never spawns a CLI turn or interactive login. Returns uptime,
 - `GET /admin/status`
 - `GET /admin/summary?window=24h|7d&source=...&hideLocal=true|false`
 - `GET /admin/sessions?source=...&profile=...&hideLocal=true|false&limit=50&offset=0`
+- `GET /admin/sessions/:sessionId` & `DELETE /admin/sessions/:sessionId`
 - `GET /admin/logs?source=...&profile=...&status=...&sessionId=...&hideLocal=true|false&limit=50&offset=0`
 - `GET /admin/jobs` & `POST /admin/jobs/:id/cancel`
 - `GET /admin/security`, `POST /admin/security/cutoff`, & `POST /admin/security/resume`
@@ -322,23 +381,24 @@ export async function streamFromOneConnector(params: {
 Paste this prompt into your AI coding assistant inside any client repo to wire it up to `OneConnector` cleanly:
 
 ```text
-Integrate this app with OneConnector (`POST ${ONECONNECTOR_URL}/v1/chat/stream` and `GET ${ONECONNECTOR_URL}/v1/sessions/:sessionId`) as a streaming connector endpoint:
+Integrate this app with OneConnector (`POST ${ONECONNECTOR_URL}/v1/chat/stream`, `GET ${ONECONNECTOR_URL}/v1/sessions/:sessionId`, and `DELETE ${ONECONNECTOR_URL}/v1/sessions/:sessionId`) as a streaming connector endpoint:
 
-1. Never call OneConnector directly from browser client code. Route requests through a server/Worker endpoint (e.g. `POST /api/ai` and `GET /api/ai/sessions/:sessionId`).
+1. Never call OneConnector directly from browser client code. Route requests through a server/Worker endpoint (e.g. `POST /api/ai`, `GET /api/ai/sessions/:sessionId`, `DELETE /api/ai/sessions/:sessionId`).
 2. Load credentials from environment/secrets:
    - Local dev (`ONECONNECTOR_URL=http://127.0.0.1:4310`): send `Authorization: Bearer ${ONECONNECTOR_API_KEY}`.
    - Production (`ONECONNECTOR_URL=https://connector.example.com`): send `CF-Access-Client-Id` and `CF-Access-Client-Secret` (plus `Authorization: Bearer` if `TUNNEL_API_KEY` is configured).
-3. Forward `X-Request-Id` (UUID), `X-Source-Feature` (e.g. `"chat-widget"`), and visitor identity headers `X-End-User-Id` and/or `X-End-User-Ip` (e.g. from `CF-Connecting-IP`) for per-user rate limiting.
+3. Forward `X-Request-Id` (UUID), `X-Source-Feature` (e.g. `"chat-widget"`), and visitor identity headers `X-End-User-Id` and/or `X-End-User-Ip` (e.g. from `CF-Connecting-IP`) for per-user rate limiting and per-user session capping (`MAX_SESSIONS_PER_USER=5`).
 4. Send JSON `{ "provider": "antigravity", "userPrompt": "...", "sessionId": "...", "generateTitle": true }`:
    - Do NOT send `profileId` (OneConnector enforces a single global profile server-side).
    - Omit `sessionId` on the first turn to create a new session.
-   - Pass an existing `sessionId` UUID on follow-up turns (unknown IDs return HTTP `404` `SESSION_NOT_FOUND`; concurrent turns on the same session return HTTP `409` `SESSION_BUSY`).
+   - Pass an existing `sessionId` UUID on follow-up turns (unknown or evicted IDs return HTTP `404` `SESSION_NOT_FOUND`; concurrent turns on the same session return HTTP `409` `SESSION_BUSY`).
    - Pass `generateTitle: true` when you want OneConnector to return an updated context-based `title` in `done.title` (and `meta.title` on subsequent turns).
 5. Stream the `text/event-stream` response through to the UI and parse `data:` JSON events (`meta`, `delta`, `done`, `error`):
-   - Persist `meta.sessionId` / `done.sessionId` and `done.title` in client state.
-   - Use `GET ${ONECONNECTOR_URL}/v1/sessions/:sessionId` (with the same auth headers) to reload past `title` and conversation `turns` when reopening a thread.
+   - Persist `meta.sessionId` immediately on `meta` (before `done`) so interrupted first turns can still recover, and persist `done.title` when received.
+   - On stream drop, reconnect, or `409` (`SESSION_BUSY`), call `GET ${ONECONNECTOR_URL}/v1/sessions/:sessionId` (with the same auth + `X-End-User-Id` headers). While `inProgress === true` (latest turn `status === "running"`), display `assistantResponse` as live partial output and poll every ~1.5–2s until `inProgress === false`.
+   - When a user deletes a chat, call `DELETE ${ONECONNECTOR_URL}/v1/sessions/:sessionId` (with the same auth + `X-End-User-Id` headers; treat `404` as already deleted).
    - If HTTP `404` (`SESSION_NOT_FOUND`) or `error.code === "SESSION_EXPIRED"`, clear the cached `sessionId` and start a fresh turn.
-   - Handle HTTP `409` (`SESSION_BUSY`), `429` (`BUSY` / `RATE_LIMITED`), and `503` (`CUTOFF`) gracefully, and wire an `AbortController` so user cancellation aborts the upstream fetch.
+   - Handle HTTP `429` (`BUSY` / `RATE_LIMITED`) and `503` (`CUTOFF`) gracefully.
 ```
 
 ## Global Profile
