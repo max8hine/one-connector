@@ -4,15 +4,19 @@ A connector layer that exposes local AI agent CLIs behind **Cloudflare Tunnel** 
 
 Built with **TypeScript**, **Hono**, **Zod**, **Node `node:sqlite`**, and **Vite+ (`vp`)**.
 
+![OneConnector Monitoring Dashboard](./public/demo.png)
+
 ## Table of Contents
 
 - [Supported Agents](#supported-agents)
 - [Why OneConnector?](#why-oneconnector)
 - [Architecture](#architecture)
+- [Security Measures](#security-measures)
 - [Requirements](#requirements)
 - [Quick Start](#quick-start)
 - [Running Locally](#running-locally)
 - [HTTP / SSE Wire Contract](#http--sse-wire-contract)
+- [Client Integration & Prompt Example](#client-integration--prompt-example)
 - [Multi-Project Profiles](#multi-project-profiles)
 - [Cloudflare Tunnel & Zero Trust Setup](#cloudflare-tunnel--zero-trust-setup)
 - [License](#license)
@@ -51,8 +55,25 @@ packages/provider-core         ProviderDriver/Instance, Registry, env allowlist,
         ▲
 packages/provider-antigravity  Antigravity (`agy`) CLI driver, NDJSON stream parser, doctor script
         ▲
-apps/connector                 Dual-port Hono server (:4310 Tunnel API, :4311 Admin API), fail-closed auth, node:sqlite WAL
+apps/connector                 Dual-port Hono server (:4310 Tunnel API, :4311 Admin API), SecurityGuard, fail-closed auth, node:sqlite WAL
+        ▲
+apps/web                       Vite + React live monitoring dashboard (served on 127.0.0.1:4311 only)
 ```
+
+## Security Measures
+
+Because `OneConnector` bridges internet-facing apps to local AI CLIs on your host machine, every layer is designed fail-closed:
+
+| Layer                           | Measure                                                                                  | How It Protects the Host                                                                                                                                                                                                                                                 |
+| ------------------------------- | ---------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| **Network Isolation**           | Dual-port loopback binding (`127.0.0.1` only)                                            | Port `4310` (Tunnel API) is the only port exposed via Cloudflare Tunnel; port `4311` (Admin Dashboard & Playground) is unreachable from the internet.                                                                                                                    |
+| **Zero-Trust Auth**             | Fail-closed Cloudflare Access JWT (`jose` JWKS) + constant-time Bearer                   | When `Cf-Access-Jwt-Assertion` is present, signature, issuer, audience (`CF_ACCESS_AUD`), and `common_name` (`SOURCE_MAP`) must verify—never falling back to `LOCAL_API_KEY`. Stored tokens/client IDs are SHA-256 hashed.                                               |
+| **Subprocess Isolation**        | Allowlisted child `env` + locked CLI settings                                            | Spawns CLIs with only `PATH`, `HOME`, and explicit overrides—never leaking `process.env` secrets. Uses `--sandbox`, `--disable-slash-commands`, and `agy-settings.json` denying `Bash`, `Shell`, `Write`, and `Edit`.                                                    |
+| **Profile & Session Scoping**   | Strict slug validation + `(source_id, profile_id, provider)` lock                        | Rejects path traversal in `profileId`; rejects cross-source or cross-profile `sessionId` resume attempts with `403` and logs hijack attempts.                                                                                                                            |
+| **Prompt & Payload Guard**      | `16 KB` body limit + `4,000`-char prompt cap + pattern inspection + `<user_input>` fence | Rejects injection/exfiltration patterns (`<\/user_input>`, instruction overrides, `.env`/`~/.ssh` probing, shell RCE payloads) with `400 UNSAFE_PROMPT`, escapes literal tags, and caps output chars per turn (`MAX_OUTPUT_CHARS`).                                      |
+| **Rate Limiting & Concurrency** | Per-actor sliding window + concurrency semaphore                                         | Limits each `X-End-User-Id` or HMAC-hashed `X-End-User-Ip` (`USER_RATE_LIMIT_MAX=20`/hr, raw IPs never stored) and caps concurrent CLI runs (`MAX_CONCURRENT_JOBS=2` → `429 BUSY`).                                                                                      |
+| **Latched Self-Cutoff**         | Automatic circuit breaker persisted in SQLite                                            | Trips on unsafe prompts, repeated auth failures, session hijack attempts, rate-limit floods, global velocity spikes, or consecutive provider errors—cancelling active tunnel jobs and blocking tunnel traffic (`503 CUTOFF`) until manually resumed on `127.0.0.1:4311`. |
+| **Model Pinning**               | `AGY_DEFAULT_MODEL` + `AGY_ALLOWED_MODELS`                                               | External callers cannot override the model in `/v1/chat/stream`; model allowlists are validated at startup.                                                                                                                                                              |
 
 ## Requirements
 
@@ -158,11 +179,110 @@ Strictly passive—never spawns a CLI turn or interactive login. Returns uptime,
 - `GET /admin/events` (SSE live job, log, & security updates)
 - `POST /admin/playground/stream`
 
-## Security Guardrails, Rate Limits & Model Pinning
+## Client Integration & Prompt Example
 
-- **Per-User Rate Limiting (`USER_RATE_LIMIT_MAX=20`):** Authenticated callers can forward `X-End-User-Id` and/or `X-End-User-Ip` so each visitor gets their own 20-request sliding window (`USER_RATE_LIMIT_WINDOW_MS=3600000`). If omitted, `one-connector` falls back to a per-`sourceId` bucket (`SOURCE_FALLBACK_RATE_LIMIT_MAX=60`). Exceeding the limit returns `429` (`code: "RATE_LIMITED"`) with a `Retry-After` header.
-- **Latched Self-Cutoff (`503 CUTOFF`):** When suspicious activity occurs (unsafe prompt patterns, repeated auth failures, cross-source session hijack attempts, rate-limit floods, global velocity spikes, or consecutive provider failures), `one-connector` automatically cancels active tunnel jobs, logs the incident in `security_events` + `request_logs`, and latches the tunnel into a `cutoff` state in SQLite. Traffic remains blocked across restarts until an operator inspects the logs on `http://127.0.0.1:4311` and clicks **Resume Tunnel** (or calls `POST /admin/security/resume`).
-- **Model Pinning (`AGY_DEFAULT_MODEL` / `AGY_ALLOWED_MODELS`):** External callers cannot choose a model in `/v1/chat/stream`. Set `AGY_DEFAULT_MODEL=gemini-4-hydrogen-low` and `AGY_ALLOWED_MODELS=gemini-4-hydrogen-low` in `.env` to pin every Antigravity turn and validate the allowed model list at startup.
+Any backend or edge app (Cloudflare Worker, Next.js API route, Hono service, etc.) can stream from `OneConnector` using standard `fetch` + `ReadableStream`.
+
+### 1. TypeScript Client Example (Cloudflare Worker / Server)
+
+```ts
+export async function streamFromOneConnector(params: {
+  baseUrl: string; // e.g. "https://connector.example.com" or "http://127.0.0.1:4310"
+  profileId: string;
+  userPrompt: string;
+  sessionId?: string;
+  endUserId?: string;
+  endUserIp?: string;
+  cfAccessClientId?: string;
+  cfAccessClientSecret?: string;
+  bearerToken?: string;
+  signal?: AbortSignal;
+  onDelta: (text: string) => void;
+  onMeta?: (meta: { requestId: string; sessionId: string; provider: string }) => void;
+}) {
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+    "X-Request-Id": crypto.randomUUID(),
+    "X-Source-Feature": "chat-widget",
+  };
+
+  if (params.cfAccessClientId && params.cfAccessClientSecret) {
+    headers["CF-Access-Client-Id"] = params.cfAccessClientId;
+    headers["CF-Access-Client-Secret"] = params.cfAccessClientSecret;
+  } else if (params.bearerToken) {
+    headers["Authorization"] = `Bearer ${params.bearerToken}`;
+  }
+
+  if (params.endUserId) headers["X-End-User-Id"] = params.endUserId;
+  if (params.endUserIp) headers["X-End-User-Ip"] = params.endUserIp;
+
+  const res = await fetch(`${params.baseUrl}/v1/chat/stream`, {
+    method: "POST",
+    headers,
+    signal: params.signal,
+    body: JSON.stringify({
+      profileId: params.profileId,
+      provider: "antigravity",
+      userPrompt: params.userPrompt,
+      ...(params.sessionId ? { sessionId: params.sessionId } : {}),
+    }),
+  });
+
+  if (!res.ok || !res.body) {
+    const errText = await res.text();
+    throw new Error(`OneConnector error (${res.status}): ${errText}`);
+  }
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+
+    buffer += decoder.decode(value, { stream: true });
+    const lines = buffer.split("\n");
+    buffer = lines.pop() ?? "";
+
+    for (const line of lines) {
+      if (!line.startsWith("data:")) continue;
+      const event = JSON.parse(line.slice(5).trim()) as
+        | { type: "meta"; requestId: string; sessionId: string; provider: string }
+        | { type: "delta"; text: string }
+        | {
+            type: "done";
+            sessionId: string;
+            usage?: { inputTokens?: number; outputTokens?: number };
+          }
+        | { type: "error"; code: string; message: string };
+
+      if (event.type === "meta") params.onMeta?.(event);
+      else if (event.type === "delta") params.onDelta(event.text);
+      else if (event.type === "error") throw new Error(`${event.code}: ${event.message}`);
+    }
+  }
+}
+```
+
+### 2. Coding-Agent Prompt Example (Hook Up a New Client App)
+
+Paste this prompt into your AI coding assistant inside any client repo to wire it up to `OneConnector` cleanly:
+
+```text
+Integrate this app with OneConnector (`POST ${ONECONNECTOR_URL}/v1/chat/stream`) as a streaming backend proxy:
+
+1. Never call OneConnector directly from browser client code. Route requests through a server/Worker endpoint (e.g. `POST /api/ai`).
+2. Load credentials from environment/secrets:
+   - Local dev (`ONECONNECTOR_URL=http://127.0.0.1:4310`): send `Authorization: Bearer ${ONECONNECTOR_API_KEY}`.
+   - Production (`ONECONNECTOR_URL=https://connector.example.com`): send `CF-Access-Client-Id` and `CF-Access-Client-Secret` (plus `Authorization: Bearer` if `TUNNEL_API_KEY` is configured).
+3. Forward `X-Request-Id` (UUID), `X-Source-Feature` (e.g. `"chat-widget"`), and visitor identity headers `X-End-User-Id` and/or `X-End-User-Ip` (e.g. from `CF-Connecting-IP`) for per-user rate limiting.
+4. Send JSON `{ "profileId": "<your-profile-id>", "provider": "antigravity", "userPrompt": "...", "sessionId": "..." }` (omit `sessionId` on the first turn).
+5. Stream the `text/event-stream` response through to the UI and parse `data:` JSON events (`meta`, `delta`, `done`, `error`):
+   - Persist `meta.sessionId` / `done.sessionId` in client state for multi-turn follow-ups.
+   - If `error.code === "SESSION_EXPIRED"`, clear the cached `sessionId` and start a fresh turn.
+   - Handle HTTP `429` (`BUSY` / `RATE_LIMITED`) and `503` (`CUTOFF`) gracefully, and wire an `AbortController` so user cancellation aborts the upstream fetch (which terminates the local CLI process).
+```
 
 ## Multi-Project Profiles
 
