@@ -4,6 +4,10 @@ import { DatabaseSync } from "node:sqlite";
 import type {
   RequestLogRow,
   RequestStatus,
+  SecurityEventKind,
+  SecurityEventRow,
+  SecurityState,
+  SessionSummary,
   SourceSummary,
   SourceType,
   SummaryMetricsResponse,
@@ -22,6 +26,7 @@ export interface InsertRequestLogInput {
   readonly sourceId: string;
   readonly sourceType: SourceType;
   readonly sourceFeature?: string | null;
+  readonly actorKey?: string | null;
   readonly profileId: string;
   readonly providerInstanceId: string;
   readonly sessionId?: string | null;
@@ -36,10 +41,31 @@ export interface InsertRequestLogInput {
   readonly stderrTail?: string | null;
 }
 
+export interface InsertSecurityEventInput {
+  readonly id: string;
+  readonly kind: SecurityEventKind;
+  readonly severity: "info" | "warn" | "critical";
+  readonly sourceId?: string | null;
+  readonly actorKey?: string | null;
+  readonly requestId?: string | null;
+  readonly reason: string;
+  readonly detail?: string | null;
+}
+
 export interface QueryLogsInput {
   readonly source?: string;
   readonly profile?: string;
   readonly status?: RequestStatus;
+  readonly sessionId?: string;
+  readonly hideLocal?: boolean;
+  readonly limit: number;
+  readonly offset: number;
+}
+
+export interface QuerySessionsInput {
+  readonly source?: string;
+  readonly profile?: string;
+  readonly hideLocal?: boolean;
   readonly limit: number;
   readonly offset: number;
 }
@@ -84,6 +110,7 @@ export class ConnectorDatabase {
         source_id TEXT NOT NULL,
         source_type TEXT NOT NULL,
         source_feature TEXT,
+        actor_key TEXT,
         profile_id TEXT NOT NULL,
         provider_instance_id TEXT NOT NULL,
         session_id TEXT,
@@ -109,8 +136,35 @@ export class ConnectorDatabase {
         updated_at TEXT NOT NULL DEFAULT (datetime('now'))
       );
 
+      CREATE TABLE IF NOT EXISTS security_state (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        status TEXT NOT NULL DEFAULT 'open',
+        tripped_at TEXT,
+        tripped_reason TEXT,
+        tripped_by TEXT,
+        tripped_source_id TEXT,
+        tripped_actor_key TEXT,
+        tripped_request_id TEXT,
+        updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+      );
+
+      INSERT OR IGNORE INTO security_state (id, status) VALUES (1, 'open');
+
+      CREATE TABLE IF NOT EXISTS security_events (
+        id TEXT PRIMARY KEY,
+        kind TEXT NOT NULL,
+        severity TEXT NOT NULL,
+        source_id TEXT,
+        actor_key TEXT,
+        request_id TEXT,
+        reason TEXT NOT NULL,
+        detail TEXT,
+        created_at TEXT NOT NULL DEFAULT (datetime('now'))
+      );
+
       CREATE INDEX IF NOT EXISTS idx_req_logs_source_time ON request_logs(source_id, created_at);
       CREATE INDEX IF NOT EXISTS idx_req_logs_created_at ON request_logs(created_at);
+      CREATE INDEX IF NOT EXISTS idx_sec_events_created_at ON security_events(created_at);
     `);
 
     const columns = this.#db.prepare("PRAGMA table_info(request_logs)").all() as Array<{
@@ -118,6 +172,9 @@ export class ConnectorDatabase {
     }>;
     if (!columns.some((col) => col.name === "provider_conversation_id")) {
       this.#db.exec("ALTER TABLE request_logs ADD COLUMN provider_conversation_id TEXT;");
+    }
+    if (!columns.some((col) => col.name === "actor_key")) {
+      this.#db.exec("ALTER TABLE request_logs ADD COLUMN actor_key TEXT;");
     }
   }
 
@@ -189,20 +246,24 @@ export class ConnectorDatabase {
       .run(providerConversationId, sessionId);
   }
 
-  insertRequestLog(input: InsertRequestLogInput): void {
-    this.#db
+  insertRequestLog(input: InsertRequestLogInput): RequestLogRow {
+    const row = this.#db
       .prepare(
         `INSERT INTO request_logs (
-           id, source_id, source_type, source_feature, profile_id, provider_instance_id,
+           id, source_id, source_type, source_feature, actor_key, profile_id, provider_instance_id,
            session_id, provider_conversation_id, status, exit_code, duration_ms,
            input_tokens, output_tokens, prompt_preview, error_message, stderr_tail
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         RETURNING id, source_id, source_type, source_feature, actor_key, profile_id, provider_instance_id,
+                   session_id, provider_conversation_id, status, exit_code, duration_ms,
+                   input_tokens, output_tokens, prompt_preview, error_message, stderr_tail, created_at`,
       )
-      .run(
+      .get(
         input.id,
         input.sourceId,
         input.sourceType,
         input.sourceFeature ?? null,
+        input.actorKey ?? null,
         input.profileId,
         input.providerInstanceId,
         input.sessionId ?? null,
@@ -216,6 +277,14 @@ export class ConnectorDatabase {
         input.errorMessage ?? null,
         input.stderrTail ?? null,
       );
+
+    if (input.sessionId) {
+      this.#db
+        .prepare(`UPDATE sessions SET updated_at = datetime('now') WHERE session_id = ?`)
+        .run(input.sessionId);
+    }
+
+    return row as unknown as RequestLogRow;
   }
 
   queryLogs(input: QueryLogsInput): RequestLogRow[] {
@@ -234,13 +303,20 @@ export class ConnectorDatabase {
       clauses.push("status = ?");
       params.push(input.status);
     }
+    if (input.sessionId) {
+      clauses.push("session_id = ?");
+      params.push(input.sessionId);
+    }
+    if (input.hideLocal) {
+      clauses.push("source_type != 'local'");
+    }
 
     const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
     params.push(input.limit, input.offset);
 
     const rows = this.#db
       .prepare(
-        `SELECT id, source_id, source_type, source_feature, profile_id, provider_instance_id,
+        `SELECT id, source_id, source_type, source_feature, actor_key, profile_id, provider_instance_id,
                 session_id, provider_conversation_id, status, exit_code, duration_ms,
                 input_tokens, output_tokens, prompt_preview, error_message, stderr_tail, created_at
          FROM request_logs
@@ -251,6 +327,69 @@ export class ConnectorDatabase {
       .all(...params);
 
     return rows as unknown as RequestLogRow[];
+  }
+
+  querySessions(input: QuerySessionsInput): SessionSummary[] {
+    const clauses: string[] = [];
+    const params: Array<string | number> = [];
+
+    if (input.source) {
+      clauses.push("s.source_id = ?");
+      params.push(input.source);
+    }
+    if (input.profile) {
+      clauses.push("s.profile_id = ?");
+      params.push(input.profile);
+    }
+    if (input.hideLocal) {
+      clauses.push("COALESCE(latest.source_type, '') != 'local'");
+      clauses.push("s.source_id != 'local-playground'");
+      clauses.push("s.source_id != 'local-dev'");
+    }
+
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+    params.push(input.limit, input.offset);
+
+    const rows = this.#db
+      .prepare(
+        `SELECT
+           s.session_id,
+           s.source_id,
+           latest.source_type AS source_type,
+           s.profile_id,
+           s.provider_instance_id,
+           s.provider_conversation_id,
+           COALESCE(agg.request_count, 0) AS request_count,
+           COALESCE(agg.success_count, 0) AS success_count,
+           COALESCE(agg.error_count, 0) AS error_count,
+           COALESCE(agg.total_input_tokens, 0) AS total_input_tokens,
+           COALESCE(agg.total_output_tokens, 0) AS total_output_tokens,
+           latest.status AS last_status,
+           latest.prompt_preview AS last_prompt_preview,
+           s.created_at,
+           s.updated_at
+         FROM sessions s
+         LEFT JOIN (
+           SELECT
+             session_id,
+             COUNT(*) AS request_count,
+             SUM(CASE WHEN status = 'success' THEN 1 ELSE 0 END) AS success_count,
+             SUM(CASE WHEN status IN ('error', 'aborted', 'busy') THEN 1 ELSE 0 END) AS error_count,
+             COALESCE(SUM(COALESCE(input_tokens, 0)), 0) AS total_input_tokens,
+             COALESCE(SUM(COALESCE(output_tokens, 0)), 0) AS total_output_tokens,
+             MAX(rowid) AS latest_rowid
+           FROM request_logs
+           WHERE session_id IS NOT NULL
+           GROUP BY session_id
+         ) agg ON agg.session_id = s.session_id
+         LEFT JOIN request_logs latest ON latest.rowid = agg.latest_rowid
+         ${where}
+         ORDER BY s.updated_at DESC, s.rowid DESC
+         LIMIT ? OFFSET ?`,
+      )
+      .all(...params);
+
+    return rows as unknown as SessionSummary[];
   }
 
   querySummary(input: QuerySummaryInput): SummaryMetricsResponse {
@@ -294,6 +433,7 @@ export class ConnectorDatabase {
         errorCount: number;
         busyCount: number;
         abortedCount: number;
+        blockedCount: number;
         inputTokens: number;
         outputTokens: number;
       }
@@ -303,6 +443,7 @@ export class ConnectorDatabase {
     let errorCount = 0;
     let busyCount = 0;
     let abortedCount = 0;
+    let blockedCount = 0;
     let inputTokens = 0;
     let outputTokens = 0;
 
@@ -312,6 +453,7 @@ export class ConnectorDatabase {
       else if (row.status === "error") errorCount++;
       else if (row.status === "busy") busyCount++;
       else if (row.status === "aborted") abortedCount++;
+      else if (row.status === "blocked") blockedCount++;
 
       const inTok = row.input_tokens ?? 0;
       const outTok = row.output_tokens ?? 0;
@@ -329,6 +471,7 @@ export class ConnectorDatabase {
           errorCount: 0,
           busyCount: 0,
           abortedCount: 0,
+          blockedCount: 0,
           inputTokens: 0,
           outputTokens: 0,
         };
@@ -341,6 +484,7 @@ export class ConnectorDatabase {
       else if (row.status === "error") group.errorCount++;
       else if (row.status === "busy") group.busyCount++;
       else if (row.status === "aborted") group.abortedCount++;
+      else if (row.status === "blocked") group.blockedCount++;
       group.inputTokens += inTok;
       group.outputTokens += outTok;
     }
@@ -357,6 +501,7 @@ export class ConnectorDatabase {
         errorCount: g.errorCount,
         busyCount: g.busyCount,
         abortedCount: g.abortedCount,
+        blockedCount: g.blockedCount,
         medianLatencyMs: percentile(g.latencies, 0.5),
         p95LatencyMs: percentile(g.latencies, 0.95),
         inputTokens: g.inputTokens,
@@ -371,12 +516,132 @@ export class ConnectorDatabase {
       errorCount,
       busyCount,
       abortedCount,
+      blockedCount,
       medianLatencyMs: percentile(allLatencies, 0.5),
       p95LatencyMs: percentile(allLatencies, 0.95),
       inputTokens,
       outputTokens,
       bySource,
     };
+  }
+
+  getSecurityState(): SecurityState {
+    const row = this.#db
+      .prepare(
+        `SELECT status, tripped_at, tripped_reason, tripped_by,
+                tripped_source_id, tripped_actor_key, tripped_request_id, updated_at
+         FROM security_state WHERE id = 1`,
+      )
+      .get() as {
+      status: "open" | "cutoff";
+      tripped_at: string | null;
+      tripped_reason: string | null;
+      tripped_by: "auto" | "manual" | null;
+      tripped_source_id: string | null;
+      tripped_actor_key: string | null;
+      tripped_request_id: string | null;
+      updated_at: string;
+    };
+
+    return {
+      status: row.status,
+      trippedAt: row.tripped_at,
+      trippedReason: row.tripped_reason,
+      trippedBy: row.tripped_by,
+      trippedSourceId: row.tripped_source_id,
+      trippedActorKey: row.tripped_actor_key,
+      trippedRequestId: row.tripped_request_id,
+      updatedAt: row.updated_at,
+    };
+  }
+
+  setSecurityCutoff(input: {
+    readonly reason: string;
+    readonly by: "auto" | "manual";
+    readonly sourceId?: string | null;
+    readonly actorKey?: string | null;
+    readonly requestId?: string | null;
+  }): SecurityState {
+    const nowIso = new Date().toISOString();
+    this.#db
+      .prepare(
+        `UPDATE security_state
+         SET status = 'cutoff',
+             tripped_at = ?,
+             tripped_reason = ?,
+             tripped_by = ?,
+             tripped_source_id = ?,
+             tripped_actor_key = ?,
+             tripped_request_id = ?,
+             updated_at = ?
+         WHERE id = 1`,
+      )
+      .run(
+        nowIso,
+        input.reason,
+        input.by,
+        input.sourceId ?? null,
+        input.actorKey ?? null,
+        input.requestId ?? null,
+        nowIso,
+      );
+
+    return this.getSecurityState();
+  }
+
+  resumeSecurityState(): SecurityState {
+    const nowIso = new Date().toISOString();
+    this.#db
+      .prepare(
+        `UPDATE security_state
+         SET status = 'open',
+             tripped_at = NULL,
+             tripped_reason = NULL,
+             tripped_by = NULL,
+             tripped_source_id = NULL,
+             tripped_actor_key = NULL,
+             tripped_request_id = NULL,
+             updated_at = ?
+         WHERE id = 1`,
+      )
+      .run(nowIso);
+
+    return this.getSecurityState();
+  }
+
+  insertSecurityEvent(input: InsertSecurityEventInput): SecurityEventRow {
+    const row = this.#db
+      .prepare(
+        `INSERT INTO security_events (
+           id, kind, severity, source_id, actor_key, request_id, reason, detail
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         RETURNING id, kind, severity, source_id, actor_key, request_id, reason, detail, created_at`,
+      )
+      .get(
+        input.id,
+        input.kind,
+        input.severity,
+        input.sourceId ?? null,
+        input.actorKey ?? null,
+        input.requestId ?? null,
+        input.reason,
+        input.detail ?? null,
+      );
+
+    return row as unknown as SecurityEventRow;
+  }
+
+  querySecurityEvents(limit = 50): SecurityEventRow[] {
+    const rows = this.#db
+      .prepare(
+        `SELECT id, kind, severity, source_id, actor_key, request_id, reason, detail, created_at
+         FROM security_events
+         ORDER BY created_at DESC, rowid DESC
+         LIMIT ?`,
+      )
+      .all(Math.min(200, Math.max(1, limit)));
+
+    return rows as unknown as SecurityEventRow[];
   }
 
   pruneExpired(logRetentionDays: number, sessionTtlDays: number): void {
@@ -386,6 +651,9 @@ export class ConnectorDatabase {
     this.#db
       .prepare(`DELETE FROM sessions WHERE updated_at < datetime('now', ?)`)
       .run(`-${Math.max(1, sessionTtlDays)} days`);
+    this.#db
+      .prepare(`DELETE FROM security_events WHERE created_at < datetime('now', ?)`)
+      .run(`-${Math.max(1, logRetentionDays)} days`);
   }
 
   close(): void {

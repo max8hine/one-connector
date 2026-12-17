@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import type { Context } from "hono";
 import { streamSSE } from "hono/streaming";
 import {
+  type ChatStreamRequest,
   ChatStreamRequestSchema,
   type RequestStatus,
   type SourceType,
@@ -17,6 +18,7 @@ import {
 import type { ConnectorConfig } from "./config.ts";
 import { type ConnectorDatabase, SessionScopeMismatchError } from "./db.ts";
 import type { JobManager } from "./jobManager.ts";
+import type { SecurityGuard } from "./security/securityGuard.ts";
 
 const SSE_KEEPALIVE_INTERVAL_MS = 15_000;
 const PROMPT_PREVIEW_MAX_CHARS = 160;
@@ -26,42 +28,55 @@ export interface StreamDeps {
   readonly db: ConnectorDatabase;
   readonly registry: ProviderRegistry;
   readonly jobManager: JobManager;
+  readonly securityGuard?: SecurityGuard;
 }
 
 export async function handleChatStreamRequest(
   c: Context,
   deps: StreamDeps,
-  source: { readonly sourceId: string; readonly sourceType: SourceType },
+  source: {
+    readonly sourceId: string;
+    readonly sourceType: SourceType;
+    readonly requestId?: string;
+    readonly actorKey?: string;
+    readonly parsedRequest?: ChatStreamRequest;
+  },
 ): Promise<Response> {
-  const incomingRequestId = c.req.header("x-request-id")?.trim();
+  const incomingRequestId = source.requestId ?? c.req.header("x-request-id")?.trim();
   const requestId =
     incomingRequestId && incomingRequestId.length <= 128 ? incomingRequestId : crypto.randomUUID();
   const sourceFeature = c.req.header("x-source-feature")?.trim().slice(0, 64) || null;
+  const actorKey = source.actorKey ?? null;
 
   c.header("X-Request-Id", requestId);
 
-  let rawBody: unknown;
-  try {
-    rawBody = await c.req.json();
-  } catch {
-    return c.json({ error: "Invalid JSON request body" }, 400);
+  let req: ChatStreamRequest;
+  if (source.parsedRequest) {
+    req = source.parsedRequest;
+  } else {
+    let rawBody: unknown;
+    try {
+      rawBody = await c.req.json();
+    } catch {
+      return c.json({ error: "Invalid JSON request body" }, 400);
+    }
+
+    const parsed = ChatStreamRequestSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      return c.json(
+        {
+          error: "Validation failed",
+          issues: parsed.error.issues.map((issue) => ({
+            path: issue.path.join("."),
+            message: issue.message,
+          })),
+        },
+        400,
+      );
+    }
+    req = parsed.data;
   }
 
-  const parsed = ChatStreamRequestSchema.safeParse(rawBody);
-  if (!parsed.success) {
-    return c.json(
-      {
-        error: "Validation failed",
-        issues: parsed.error.issues.map((issue) => ({
-          path: issue.path.join("."),
-          message: issue.message,
-        })),
-      },
-      400,
-    );
-  }
-
-  const req = parsed.data;
   const promptPreview = req.userPrompt.slice(0, PROMPT_PREVIEW_MAX_CHARS);
 
   let profile;
@@ -104,6 +119,29 @@ export async function handleChatStreamRequest(
     });
   } catch (error) {
     if (error instanceof SessionScopeMismatchError) {
+      if (source.sourceType === "tunnel") {
+        deps.securityGuard?.recordSessionHijack({
+          sourceId: source.sourceId,
+          actorKey,
+          requestId,
+          sessionId: req.sessionId ?? "",
+        });
+      }
+      const blockedRow = deps.db.insertRequestLog({
+        id: requestId,
+        sourceId: source.sourceId,
+        sourceType: source.sourceType,
+        sourceFeature,
+        actorKey,
+        profileId: profile.profileId,
+        providerInstanceId: instance.instanceId,
+        sessionId: req.sessionId ?? null,
+        status: "blocked",
+        durationMs: 0,
+        promptPreview,
+        errorMessage: error.message,
+      });
+      deps.jobManager.publishLogCreated(blockedRow);
       return c.json({ error: error.message }, 403);
     }
     throw error;
@@ -121,11 +159,12 @@ export async function handleChatStreamRequest(
   });
 
   if (!jobHandle) {
-    deps.db.insertRequestLog({
+    const busyRow = deps.db.insertRequestLog({
       id: requestId,
       sourceId: source.sourceId,
       sourceType: source.sourceType,
       sourceFeature,
+      actorKey,
       profileId: profile.profileId,
       providerInstanceId: instance.instanceId,
       sessionId: session.sessionId,
@@ -135,6 +174,7 @@ export async function handleChatStreamRequest(
       promptPreview,
       errorMessage: "Server at maximum concurrent jobs",
     });
+    deps.jobManager.publishLogCreated(busyRow);
 
     return c.json(
       {
@@ -253,11 +293,12 @@ export async function handleChatStreamRequest(
 
       jobHandle.finish(terminalJobState);
 
-      deps.db.insertRequestLog({
+      const logRow = deps.db.insertRequestLog({
         id: requestId,
         sourceId: source.sourceId,
         sourceType: source.sourceType,
         sourceFeature,
+        actorKey,
         profileId: profile.profileId,
         providerInstanceId: instance.instanceId,
         sessionId: session.sessionId,
@@ -271,6 +312,28 @@ export async function handleChatStreamRequest(
         errorMessage: errorMessage ?? null,
         stderrTail: stderrTail ?? null,
       });
+      deps.jobManager.publishLogCreated(logRow);
+
+      if (source.sourceType === "tunnel") {
+        if (finalStatus === "success") {
+          deps.securityGuard?.recordSuccess();
+        } else if (finalStatus === "error") {
+          if (errorMessage?.includes("output exceeded limit")) {
+            deps.securityGuard?.recordOutputLimitExceeded({
+              sourceId: source.sourceId,
+              actorKey,
+              requestId,
+            });
+          } else {
+            deps.securityGuard?.recordProviderError({
+              sourceId: source.sourceId,
+              actorKey,
+              requestId,
+              detail: errorMessage ?? "Provider execution failed",
+            });
+          }
+        }
+      }
     }
   });
 }

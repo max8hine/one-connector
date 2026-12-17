@@ -8,6 +8,7 @@ import { AuthService } from "./auth.ts";
 import { loadConfig } from "./config.ts";
 import { ConnectorDatabase } from "./db.ts";
 import { JobManager } from "./jobManager.ts";
+import { SecurityGuard } from "./security/securityGuard.ts";
 import { createTunnelApp } from "./tunnelServer.ts";
 
 async function main() {
@@ -47,6 +48,12 @@ async function main() {
     maxConcurrentJobs: config.maxConcurrentJobs,
   });
 
+  const securityGuard = new SecurityGuard({
+    db,
+    jobManager,
+    config: config.security,
+  });
+
   const auth = new AuthService({
     localApiKey: config.localApiKey,
     tunnelApiKey: config.tunnelApiKey,
@@ -61,6 +68,7 @@ async function main() {
     registry,
     jobManager,
     auth,
+    securityGuard,
     startedAtMs,
   });
 
@@ -69,6 +77,8 @@ async function main() {
     db,
     registry,
     jobManager,
+    securityGuard,
+    startedAtMs,
   });
 
   const tunnelServer = serve({
@@ -85,6 +95,9 @@ async function main() {
 
   console.log(`[one-connector] Tunnel API listening on http://127.0.0.1:${config.tunnelPort}`);
   console.log(`[one-connector] Admin API  listening on http://127.0.0.1:${config.adminPort}`);
+  if (fs.existsSync(path.join(config.webDistDir, "index.html"))) {
+    console.log(`[one-connector] Dashboard  available at http://127.0.0.1:${config.adminPort}`);
+  }
 
   const pidPath = path.join(path.dirname(config.dbPath), "connector.pid");
   if (config.dbPath !== ":memory:") {

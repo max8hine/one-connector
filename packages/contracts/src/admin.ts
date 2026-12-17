@@ -1,10 +1,11 @@
 import { z } from "zod";
 import { ProfileIdSchema, ProviderInstanceIdSchema } from "./identifiers.ts";
+import { ProviderStatusSnapshotSchema } from "./provider.ts";
 
 export const SourceTypeSchema = z.enum(["tunnel", "local"]);
 export type SourceType = z.infer<typeof SourceTypeSchema>;
 
-export const RequestStatusSchema = z.enum(["success", "error", "busy", "aborted"]);
+export const RequestStatusSchema = z.enum(["success", "error", "busy", "aborted", "blocked"]);
 export type RequestStatus = z.infer<typeof RequestStatusSchema>;
 
 export const LiveJobStateSchema = z.enum([
@@ -37,6 +38,7 @@ export const RequestLogRowSchema = z.object({
   source_id: z.string(),
   source_type: SourceTypeSchema,
   source_feature: z.string().nullable(),
+  actor_key: z.string().nullable(),
   profile_id: z.string(),
   provider_instance_id: z.string(),
   session_id: z.string().nullable(),
@@ -62,6 +64,7 @@ export const SourceSummarySchema = z.object({
   errorCount: z.number().int().nonnegative(),
   busyCount: z.number().int().nonnegative(),
   abortedCount: z.number().int().nonnegative(),
+  blockedCount: z.number().int().nonnegative(),
   medianLatencyMs: z.number().nonnegative().nullable(),
   p95LatencyMs: z.number().nonnegative().nullable(),
   inputTokens: z.number().int().nonnegative(),
@@ -77,6 +80,7 @@ export const SummaryMetricsResponseSchema = z.object({
   errorCount: z.number().int().nonnegative(),
   busyCount: z.number().int().nonnegative(),
   abortedCount: z.number().int().nonnegative(),
+  blockedCount: z.number().int().nonnegative(),
   medianLatencyMs: z.number().nonnegative().nullable(),
   p95LatencyMs: z.number().nonnegative().nullable(),
   inputTokens: z.number().int().nonnegative(),
@@ -86,6 +90,85 @@ export const SummaryMetricsResponseSchema = z.object({
 
 export type SummaryMetricsResponse = z.infer<typeof SummaryMetricsResponseSchema>;
 
+export const SessionSummarySchema = z.object({
+  session_id: z.string(),
+  source_id: z.string(),
+  source_type: SourceTypeSchema.nullable(),
+  profile_id: z.string(),
+  provider_instance_id: z.string(),
+  provider_conversation_id: z.string().nullable(),
+  request_count: z.number().int().nonnegative(),
+  success_count: z.number().int().nonnegative(),
+  error_count: z.number().int().nonnegative(),
+  total_input_tokens: z.number().int().nonnegative(),
+  total_output_tokens: z.number().int().nonnegative(),
+  last_status: RequestStatusSchema.nullable(),
+  last_prompt_preview: z.string().nullable(),
+  created_at: z.string(),
+  updated_at: z.string(),
+});
+
+export type SessionSummary = z.infer<typeof SessionSummarySchema>;
+
+export const AdminStatusResponseSchema = z.object({
+  uptimeSeconds: z.number().nonnegative(),
+  activeJobs: z.number().int().nonnegative(),
+  maxConcurrentJobs: z.number().int().positive(),
+  providers: z.array(ProviderStatusSnapshotSchema),
+  profiles: z.array(z.string()),
+});
+
+export type AdminStatusResponse = z.infer<typeof AdminStatusResponseSchema>;
+
+export const SecurityCutoffStatusSchema = z.enum(["open", "cutoff"]);
+export type SecurityCutoffStatus = z.infer<typeof SecurityCutoffStatusSchema>;
+
+export const SecurityEventKindSchema = z.enum([
+  "rate_limited",
+  "auth_failure",
+  "session_hijack",
+  "unsafe_prompt",
+  "provider_error",
+  "output_limit_exceeded",
+  "cutoff_tripped",
+  "cutoff_resumed",
+]);
+export type SecurityEventKind = z.infer<typeof SecurityEventKindSchema>;
+
+export const SecurityStateSchema = z.object({
+  status: SecurityCutoffStatusSchema,
+  trippedAt: z.string().nullable(),
+  trippedReason: z.string().nullable(),
+  trippedBy: z.enum(["auto", "manual"]).nullable(),
+  trippedSourceId: z.string().nullable(),
+  trippedActorKey: z.string().nullable(),
+  trippedRequestId: z.string().nullable(),
+  updatedAt: z.string(),
+});
+
+export type SecurityState = z.infer<typeof SecurityStateSchema>;
+
+export const SecurityEventRowSchema = z.object({
+  id: z.string(),
+  kind: SecurityEventKindSchema,
+  severity: z.enum(["info", "warn", "critical"]),
+  source_id: z.string().nullable(),
+  actor_key: z.string().nullable(),
+  request_id: z.string().nullable(),
+  reason: z.string(),
+  detail: z.string().nullable(),
+  created_at: z.string(),
+});
+
+export type SecurityEventRow = z.infer<typeof SecurityEventRowSchema>;
+
+export const AdminSecurityResponseSchema = z.object({
+  state: SecurityStateSchema,
+  events: z.array(SecurityEventRowSchema),
+});
+
+export type AdminSecurityResponse = z.infer<typeof AdminSecurityResponseSchema>;
+
 export const AdminEventSchema = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("job.updated"),
@@ -94,6 +177,15 @@ export const AdminEventSchema = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("job.removed"),
     jobId: z.string(),
+  }),
+  z.object({
+    type: z.literal("log.created"),
+    log: RequestLogRowSchema,
+  }),
+  z.object({
+    type: z.literal("security.updated"),
+    state: SecurityStateSchema,
+    event: SecurityEventRowSchema.optional(),
   }),
 ]);
 

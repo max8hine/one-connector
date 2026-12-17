@@ -1,20 +1,28 @@
 import { Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import type { HealthResponse } from "@one-connector/contracts";
-import { AuthError, type AuthService, type AuthenticatedSource } from "./auth.ts";
+import type { AuthService } from "./auth.ts";
+import type { SecurityGuard } from "./security/securityGuard.ts";
+import {
+  createAuthMiddleware,
+  createCutoffMiddleware,
+  createRequestGuardMiddleware,
+  type TunnelVariables,
+} from "./security/securityMiddleware.ts";
 import { handleChatStreamRequest, type StreamDeps } from "./streamExecution.ts";
 
 const MAX_REQUEST_BODY_BYTES = 16 * 1024;
 
 export interface TunnelServerDeps extends StreamDeps {
   readonly auth: AuthService;
+  readonly securityGuard: SecurityGuard;
   readonly startedAtMs: number;
 }
 
 export function createTunnelApp(deps: TunnelServerDeps): Hono<{
-  Variables: { source: AuthenticatedSource };
+  Variables: TunnelVariables;
 }> {
-  const app = new Hono<{ Variables: { source: AuthenticatedSource } }>();
+  const app = new Hono<{ Variables: TunnelVariables }>();
 
   // Strictly passive health endpoint: never spawns a provider turn or login flow.
   app.get("/health", (c) => {
@@ -31,6 +39,8 @@ export function createTunnelApp(deps: TunnelServerDeps): Hono<{
     return c.json(response);
   });
 
+  app.use("/v1/*", createCutoffMiddleware(deps.securityGuard));
+
   app.use(
     "/v1/*",
     bodyLimit({
@@ -39,25 +49,25 @@ export function createTunnelApp(deps: TunnelServerDeps): Hono<{
     }),
   );
 
-  app.use("/v1/*", async (c, next) => {
-    try {
-      const source = await deps.auth.authenticateRequest({
-        accessJwt: c.req.header("cf-access-jwt-assertion"),
-        authorization: c.req.header("authorization"),
-      });
-      c.set("source", source);
-      await next();
-    } catch (error) {
-      if (error instanceof AuthError) {
-        return c.json({ error: error.message }, error.statusCode);
-      }
-      return c.json({ error: "Authentication failed" }, 401);
-    }
-  });
+  app.use("/v1/*", createAuthMiddleware({ auth: deps.auth, securityGuard: deps.securityGuard }));
+
+  app.use(
+    "/v1/chat/stream",
+    createRequestGuardMiddleware({
+      db: deps.db,
+      jobManager: deps.jobManager,
+      securityGuard: deps.securityGuard,
+    }),
+  );
 
   app.post("/v1/chat/stream", (c) => {
     const source = c.get("source");
-    return handleChatStreamRequest(c, deps, source);
+    return handleChatStreamRequest(c, deps, {
+      ...source,
+      requestId: c.get("requestId"),
+      actorKey: c.get("actorKey"),
+      parsedRequest: c.get("parsedChatRequest"),
+    });
   });
 
   return app;

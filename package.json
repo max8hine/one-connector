@@ -9,8 +9,9 @@
   "scripts": {
     "prepare": "vp config --no-agent",
     "dev": "pnpm --filter @one-connector/connector dev",
-    "start": "pnpm --filter @one-connector/connector start",
-    "start:tunnel": "cf tunnels run \"${CLOUDFLARED_TUNNEL_NAME:-one-connector}\"",
+    "dev:web": "pnpm --filter @one-connector/web dev",
+    "start": "node scripts/start.ts",
+    "start:tunnel": "node --env-file-if-exists=.env scripts/start-tunnel.ts",
     "stop": "node scripts/stop.ts",
     "doctor:antigravity": "pnpm --filter @one-connector/provider-antigravity run doctor",
     "check": "vp check",

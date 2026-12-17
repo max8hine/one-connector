@@ -42,6 +42,9 @@ export const StreamErrorCodeSchema = z.enum([
   "PROVIDER_ERROR",
   "SESSION_EXPIRED",
   "CANCELLED",
+  "RATE_LIMITED",
+  "CUTOFF",
+  "UNSAFE_PROMPT",
 ]);
 
 export type StreamErrorCode = z.infer<typeof StreamErrorCodeSchema>;

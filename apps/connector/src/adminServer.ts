@@ -3,14 +3,99 @@ import path from "node:path";
 import { Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import { streamSSE } from "hono/streaming";
-import { RequestStatusSchema } from "@one-connector/contracts";
+import {
+  type AdminSecurityResponse,
+  type AdminStatusResponse,
+  ProfileIdSchema,
+  RequestStatusSchema,
+} from "@one-connector/contracts";
 import { resolveProfile } from "@one-connector/provider-core";
+import { SecurityGuard } from "./security/securityGuard.ts";
 import { handleChatStreamRequest, type StreamDeps } from "./streamExecution.ts";
 
 const MAX_REQUEST_BODY_BYTES = 16 * 1024;
 
-export function createAdminApp(deps: StreamDeps): Hono {
+export interface AdminServerDeps extends StreamDeps {
+  readonly startedAtMs?: number;
+}
+
+const CONTENT_TYPES: Readonly<Record<string, string>> = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "application/javascript; charset=utf-8",
+  ".mjs": "application/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".json": "application/json; charset=utf-8",
+  ".png": "image/png",
+  ".ico": "image/x-icon",
+  ".woff2": "font/woff2",
+  ".map": "application/json; charset=utf-8",
+};
+
+function listProfileIds(profilesDir: string): string[] {
+  try {
+    return fs
+      .readdirSync(profilesDir, { withFileTypes: true })
+      .filter((entry) => entry.isDirectory() && ProfileIdSchema.safeParse(entry.name).success)
+      .map((entry) => entry.name)
+      .sort();
+  } catch {
+    return [];
+  }
+}
+
+export function createAdminApp(deps: AdminServerDeps): Hono {
   const app = new Hono();
+  const startedAtMs = deps.startedAtMs ?? Date.now();
+  const securityGuard =
+    deps.securityGuard ??
+    new SecurityGuard({
+      db: deps.db,
+      jobManager: deps.jobManager,
+      config: deps.config.security,
+    });
+
+  app.get("/admin/status", (c) => {
+    const response: AdminStatusResponse = {
+      uptimeSeconds: Math.max(0, Math.floor((Date.now() - startedAtMs) / 1_000)),
+      activeJobs: deps.jobManager.activeCount,
+      maxConcurrentJobs: deps.jobManager.maxConcurrentJobs,
+      providers: deps.registry.getCachedSnapshots(),
+      profiles: listProfileIds(deps.config.profilesDir),
+    };
+    return c.json(response);
+  });
+
+  app.get("/admin/security", (c) => {
+    const limit = Math.min(
+      200,
+      Math.max(1, Number.parseInt(c.req.query("limit") ?? "50", 10) || 50),
+    );
+    const response: AdminSecurityResponse = {
+      state: securityGuard.getState(),
+      events: securityGuard.getRecentEvents(limit),
+    };
+    return c.json(response);
+  });
+
+  app.post("/admin/security/cutoff", async (c) => {
+    let reason = "Manual emergency cutoff triggered by operator";
+    try {
+      const body = (await c.req.json()) as { reason?: unknown };
+      if (typeof body?.reason === "string" && body.reason.trim().length > 0) {
+        reason = body.reason.trim().slice(0, 200);
+      }
+    } catch {
+      // Optional JSON body.
+    }
+    const state = securityGuard.tripCutoff({ reason, by: "manual" });
+    return c.json({ ok: true, state });
+  });
+
+  app.post("/admin/security/resume", (c) => {
+    const state = securityGuard.manualResume();
+    return c.json({ ok: true, state });
+  });
 
   app.get("/admin/summary", (c) => {
     const rawWindow = c.req.query("window");
@@ -25,6 +110,8 @@ export function createAdminApp(deps: StreamDeps): Hono {
   app.get("/admin/logs", (c) => {
     const source = c.req.query("source") || undefined;
     const profile = c.req.query("profile") || undefined;
+    const sessionId = c.req.query("sessionId") || undefined;
+    const hideLocal = c.req.query("hideLocal") === "true";
     const rawStatus = c.req.query("status");
     const parsedStatus = rawStatus ? RequestStatusSchema.safeParse(rawStatus) : undefined;
     if (parsedStatus && !parsedStatus.success) {
@@ -41,10 +128,32 @@ export function createAdminApp(deps: StreamDeps): Hono {
       source,
       profile,
       status: parsedStatus?.data,
+      sessionId,
+      hideLocal,
       limit,
       offset,
     });
     return c.json({ logs: rows, limit, offset });
+  });
+
+  app.get("/admin/sessions", (c) => {
+    const source = c.req.query("source") || undefined;
+    const profile = c.req.query("profile") || undefined;
+    const hideLocal = c.req.query("hideLocal") === "true";
+    const limit = Math.min(
+      200,
+      Math.max(1, Number.parseInt(c.req.query("limit") ?? "50", 10) || 50),
+    );
+    const offset = Math.max(0, Number.parseInt(c.req.query("offset") ?? "0", 10) || 0);
+
+    const sessions = deps.db.querySessions({
+      source,
+      profile,
+      hideLocal,
+      limit,
+      offset,
+    });
+    return c.json({ sessions, limit, offset });
   });
 
   app.get("/admin/jobs", (c) => {
@@ -148,14 +257,7 @@ export function createAdminApp(deps: StreamDeps): Hono {
         : indexPath;
 
     const ext = path.extname(fileToServe);
-    const contentType =
-      ext === ".js"
-        ? "application/javascript; charset=utf-8"
-        : ext === ".css"
-          ? "text/css; charset=utf-8"
-          : ext === ".svg"
-            ? "image/svg+xml"
-            : "text/html; charset=utf-8";
+    const contentType = CONTENT_TYPES[ext] ?? "text/html; charset=utf-8";
 
     return c.body(fs.readFileSync(fileToServe), 200, { "Content-Type": contentType });
   });

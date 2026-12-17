@@ -1,5 +1,22 @@
 import path from "node:path";
 
+export interface SecurityConfig {
+  readonly actorHashSecret: string;
+  readonly userRateLimitMax: number;
+  readonly userRateLimitWindowMs: number;
+  readonly sourceFallbackRateLimitMax: number;
+  readonly globalRateLimitMax: number;
+  readonly globalRateLimitWindowMs: number;
+  readonly anomalyWindowMs: number;
+  readonly unsafePromptTripThreshold: number;
+  readonly authFailTripThreshold: number;
+  readonly sessionHijackTripThreshold: number;
+  readonly rateLimitActorFloodThreshold: number;
+  readonly rateLimitDistinctActorsTripThreshold: number;
+  readonly providerErrorTripThreshold: number;
+  readonly outputLimitTripThreshold: number;
+}
+
 export interface ConnectorConfig {
   readonly tunnelPort: number;
   readonly adminPort: number;
@@ -18,7 +35,9 @@ export interface ConnectorConfig {
   readonly sourceMap: Readonly<Record<string, string>>;
   readonly agyBinaryPath?: string;
   readonly agyDefaultModel?: string;
+  readonly agyAllowedModels?: readonly string[];
   readonly enableMockProvider: boolean;
+  readonly security?: SecurityConfig;
 }
 
 function parseIntEnv(value: string | undefined, fallback: number): number {
@@ -42,10 +61,31 @@ function parseSourceMap(raw: string | undefined): Record<string, string> {
   return result;
 }
 
+function parseAllowedModels(raw: string | undefined): readonly string[] | undefined {
+  if (!raw || raw.trim().length === 0) return undefined;
+  const list = raw
+    .split(",")
+    .map((m) => m.trim())
+    .filter(Boolean);
+  return list.length > 0 ? list : undefined;
+}
+
 export function loadConfig(
   env: Readonly<Record<string, string | undefined>> = process.env,
   repoRoot = path.resolve(import.meta.dirname, "../../.."),
 ): ConnectorConfig {
+  const localApiKey = env.LOCAL_API_KEY ?? "";
+  const agyDefaultModel = env.AGY_DEFAULT_MODEL?.trim() || undefined;
+  const agyAllowedModels = parseAllowedModels(env.AGY_ALLOWED_MODELS);
+
+  if (agyAllowedModels) {
+    if (!agyDefaultModel || !agyAllowedModels.includes(agyDefaultModel)) {
+      throw new Error(
+        `AGY_DEFAULT_MODEL (${agyDefaultModel ?? "unset"}) must be one of AGY_ALLOWED_MODELS (${agyAllowedModels.join(", ")})`,
+      );
+    }
+  }
+
   return {
     tunnelPort: parseIntEnv(env.TUNNEL_PORT, 4310),
     adminPort: parseIntEnv(env.ADMIN_PORT, 4311),
@@ -57,13 +97,33 @@ export function loadConfig(
     webDistDir: path.resolve(repoRoot, "./apps/web/dist"),
     logRetentionDays: parseIntEnv(env.LOG_RETENTION_DAYS, 30),
     sessionTtlDays: parseIntEnv(env.SESSION_TTL_DAYS, 7),
-    localApiKey: env.LOCAL_API_KEY ?? "",
+    localApiKey,
     tunnelApiKey: env.TUNNEL_API_KEY || undefined,
     cfAccessTeamDomain: env.CF_ACCESS_TEAM_DOMAIN || undefined,
     cfAccessAud: env.CF_ACCESS_AUD || undefined,
     sourceMap: parseSourceMap(env.SOURCE_MAP),
     agyBinaryPath: env.AGY_BINARY_PATH || undefined,
-    agyDefaultModel: env.AGY_DEFAULT_MODEL || undefined,
+    agyDefaultModel,
+    agyAllowedModels,
     enableMockProvider: env.ENABLE_MOCK_PROVIDER === "true",
+    security: {
+      actorHashSecret: env.ACTOR_HASH_SECRET?.trim() || localApiKey || "one-connector-actor-salt",
+      userRateLimitMax: parseIntEnv(env.USER_RATE_LIMIT_MAX, 20),
+      userRateLimitWindowMs: parseIntEnv(env.USER_RATE_LIMIT_WINDOW_MS, 3_600_000),
+      sourceFallbackRateLimitMax: parseIntEnv(env.SOURCE_FALLBACK_RATE_LIMIT_MAX, 60),
+      globalRateLimitMax: parseIntEnv(env.GLOBAL_RATE_LIMIT_MAX, 60),
+      globalRateLimitWindowMs: parseIntEnv(env.GLOBAL_RATE_LIMIT_WINDOW_MS, 300_000),
+      anomalyWindowMs: parseIntEnv(env.ANOMALY_WINDOW_MS, 300_000),
+      unsafePromptTripThreshold: parseIntEnv(env.UNSAFE_PROMPT_TRIP_THRESHOLD, 1),
+      authFailTripThreshold: parseIntEnv(env.AUTH_FAIL_TRIP_THRESHOLD, 5),
+      sessionHijackTripThreshold: parseIntEnv(env.SESSION_HIJACK_TRIP_THRESHOLD, 3),
+      rateLimitActorFloodThreshold: parseIntEnv(env.RATE_LIMIT_ACTOR_FLOOD_THRESHOLD, 10),
+      rateLimitDistinctActorsTripThreshold: parseIntEnv(
+        env.RATE_LIMIT_DISTINCT_ACTORS_TRIP_THRESHOLD,
+        3,
+      ),
+      providerErrorTripThreshold: parseIntEnv(env.PROVIDER_ERROR_TRIP_THRESHOLD, 5),
+      outputLimitTripThreshold: parseIntEnv(env.OUTPUT_LIMIT_TRIP_THRESHOLD, 2),
+    },
   };
 }

@@ -4,6 +4,9 @@ import type {
   LiveJobState,
   ProfileId,
   ProviderInstanceId,
+  RequestLogRow,
+  SecurityEventRow,
+  SecurityState,
   SourceType,
 } from "@one-connector/contracts";
 import { terminateProcessGroup } from "@one-connector/provider-core";
@@ -64,6 +67,24 @@ export class JobManager {
     for (const listener of this.#listeners) {
       listener(event);
     }
+  }
+
+  publishLogCreated(log: RequestLogRow): void {
+    this.#emit({ type: "log.created", log });
+  }
+
+  publishSecurityUpdated(state: SecurityState, event?: SecurityEventRow): void {
+    this.#emit({ type: "security.updated", state, event });
+  }
+
+  cancelTunnelJobs(): number {
+    let cancelled = 0;
+    for (const [id, record] of this.#jobs.entries()) {
+      if (record.snapshot.sourceType === "tunnel" && this.cancel(id)) {
+        cancelled++;
+      }
+    }
+    return cancelled;
   }
 
   tryAcquire(input: {

@@ -87,11 +87,11 @@ pnpm doctor:antigravity   # runs a live isolated turn against profiles/example
 ## Running Locally
 
 ```bash
-# Start dual-port server (127.0.0.1:4310 & 127.0.0.1:4311)
-pnpm start                # or `pnpm dev` for watch mode
+# Start dual-port server (127.0.0.1:4310 Tunnel API & 127.0.0.1:4311 Admin Dashboard)
+pnpm start                # or `pnpm dev` for watch mode (`pnpm dev:web` for Vite HMR)
 
-# Expose port 4310 via your named Cloudflare Tunnel (optional, in a second terminal)
-pnpm start:tunnel
+# Start connector + live dashboard (http://127.0.0.1:4311) + Cloudflare Tunnel together
+pnpm start tunnel         # or `pnpm start:tunnel` (pass `--no-open` to skip opening browser)
 
 # Gracefully stop both connector and tunnel processes
 pnpm stop
@@ -125,7 +125,12 @@ curl -N -X POST http://127.0.0.1:4310/v1/chat/stream \
 }
 ```
 
-Optional headers: `X-Request-Id` (echoed back and persisted for cross-system tracing) and `X-Source-Feature`.
+Optional headers:
+
+- `X-Request-Id` — echoed back and persisted for cross-system tracing
+- `X-Source-Feature` — feature tag recorded in request logs
+- `X-End-User-Id` — optional end-user identifier forwarded by an authenticated client app for per-user rate limiting (default `20` requests/hour)
+- `X-End-User-Ip` — optional visitor IP forwarded by an authenticated client app (e.g. from `CF-Connecting-IP`); `one-connector` immediately hashes it with `HMAC-SHA256` before storing `actor_key` so raw IPs are never persisted
 
 **Response (`Content-Type: text/event-stream`):**
 
@@ -133,7 +138,7 @@ Optional headers: `X-Request-Id` (echoed back and persisted for cross-system tra
 { "type": "meta", "requestId": "...", "sessionId": "uuid", "provider": "antigravity" }
 { "type": "delta", "text": "We offer..." }
 { "type": "done", "sessionId": "uuid", "usage": { "inputTokens": 120, "outputTokens": 45 } }
-{ "type": "error", "code": "BUSY" | "TIMEOUT" | "PROVIDER_ERROR" | "SESSION_EXPIRED" | "CANCELLED", "message": "..." }
+{ "type": "error", "code": "BUSY" | "TIMEOUT" | "PROVIDER_ERROR" | "SESSION_EXPIRED" | "CANCELLED" | "RATE_LIMITED" | "CUTOFF" | "UNSAFE_PROMPT", "message": "..." }
 ```
 
 ### `GET /health`
@@ -142,12 +147,22 @@ Strictly passive—never spawns a CLI turn or interactive login. Returns uptime,
 
 ### Admin Endpoints (`127.0.0.1:4311` only)
 
+- `GET /` (React Monitoring Dashboard — live sessions, logs, active jobs, and local playground)
+- `GET /admin/status`
 - `GET /admin/summary?window=24h|7d&source=...&hideLocal=true|false`
-- `GET /admin/logs?source=...&profile=...&status=...&limit=50&offset=0`
+- `GET /admin/sessions?source=...&profile=...&hideLocal=true|false&limit=50&offset=0`
+- `GET /admin/logs?source=...&profile=...&status=...&sessionId=...&hideLocal=true|false&limit=50&offset=0`
 - `GET /admin/jobs` & `POST /admin/jobs/:id/cancel`
+- `GET /admin/security`, `POST /admin/security/cutoff`, & `POST /admin/security/resume`
 - `POST /admin/providers/:id/probe`
-- `GET /admin/events` (SSE live job updates)
+- `GET /admin/events` (SSE live job, log, & security updates)
 - `POST /admin/playground/stream`
+
+## Security Guardrails, Rate Limits & Model Pinning
+
+- **Per-User Rate Limiting (`USER_RATE_LIMIT_MAX=20`):** Authenticated callers can forward `X-End-User-Id` and/or `X-End-User-Ip` so each visitor gets their own 20-request sliding window (`USER_RATE_LIMIT_WINDOW_MS=3600000`). If omitted, `one-connector` falls back to a per-`sourceId` bucket (`SOURCE_FALLBACK_RATE_LIMIT_MAX=60`). Exceeding the limit returns `429` (`code: "RATE_LIMITED"`) with a `Retry-After` header.
+- **Latched Self-Cutoff (`503 CUTOFF`):** When suspicious activity occurs (unsafe prompt patterns, repeated auth failures, cross-source session hijack attempts, rate-limit floods, global velocity spikes, or consecutive provider failures), `one-connector` automatically cancels active tunnel jobs, logs the incident in `security_events` + `request_logs`, and latches the tunnel into a `cutoff` state in SQLite. Traffic remains blocked across restarts until an operator inspects the logs on `http://127.0.0.1:4311` and clicks **Resume Tunnel** (or calls `POST /admin/security/resume`).
+- **Model Pinning (`AGY_DEFAULT_MODEL` / `AGY_ALLOWED_MODELS`):** External callers cannot choose a model in `/v1/chat/stream`. Set `AGY_DEFAULT_MODEL=gemini-4-hydrogen-low` and `AGY_ALLOWED_MODELS=gemini-4-hydrogen-low` in `.env` to pin every Antigravity turn and validate the allowed model list at startup.
 
 ## Multi-Project Profiles
 
