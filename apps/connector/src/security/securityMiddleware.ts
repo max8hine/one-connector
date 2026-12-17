@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import type { MiddlewareHandler } from "hono";
 import { ChatStreamRequestSchema, type ChatStreamRequest } from "@one-connector/contracts";
+import { GLOBAL_PROFILE_ID } from "@one-connector/provider-core";
 import { AuthError, type AuthService, type AuthenticatedSource } from "../auth.ts";
 import type { ConnectorDatabase } from "../db.ts";
 import type { JobManager } from "../jobManager.ts";
@@ -101,7 +102,7 @@ export function createRequestGuardMiddleware(
         sourceType: source.sourceType,
         sourceFeature,
         actorKey: actor.actorKey,
-        profileId: "unknown",
+        profileId: GLOBAL_PROFILE_ID,
         providerInstanceId: "unknown",
         status: "blocked",
         durationMs: 0,
@@ -160,7 +161,7 @@ export function createRequestGuardMiddleware(
         sourceType: source.sourceType,
         sourceFeature,
         actorKey: actor.actorKey,
-        profileId: parsed.data.profileId,
+        profileId: GLOBAL_PROFILE_ID,
         providerInstanceId: parsed.data.provider,
         sessionId: parsed.data.sessionId ?? null,
         status: "blocked",

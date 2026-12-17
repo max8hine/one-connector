@@ -56,6 +56,15 @@ export class JobManager {
     return [...this.#jobs.values()].map((record) => ({ ...record.snapshot }));
   }
 
+  hasActiveJobForSession(sessionId: string): boolean {
+    for (const record of this.#jobs.values()) {
+      if (record.snapshot.sessionId === sessionId) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   subscribe(listener: AdminEventListener): () => void {
     this.#listeners.add(listener);
     return () => {

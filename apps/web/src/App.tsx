@@ -340,11 +340,11 @@ export function App() {
   }, [summary, sessions, logs]);
 
   const availableProfiles = useMemo(() => {
-    const set = new Set<string>(status?.profiles ?? []);
+    const set = new Set<string>();
     for (const sess of sessions) set.add(sess.profile_id);
     for (const log of logs) set.add(log.profile_id);
     return [...set].sort();
-  }, [status, sessions, logs]);
+  }, [sessions, logs]);
 
   const activeSessionIds = useMemo(() => {
     const set = new Set<string>();
@@ -363,6 +363,7 @@ export function App() {
         (s.provider_conversation_id?.toLowerCase().includes(q) ?? false) ||
         s.source_id.toLowerCase().includes(q) ||
         s.profile_id.toLowerCase().includes(q) ||
+        (s.title?.toLowerCase().includes(q) ?? false) ||
         (s.last_prompt_preview?.toLowerCase().includes(q) ?? false),
     );
   }, [sessions, searchQuery]);
@@ -1067,8 +1068,14 @@ export function App() {
                         )}
                       </div>
 
+                      {sess.title && (
+                        <p className="mt-1.5 line-clamp-1 text-xs font-medium text-zinc-100">
+                          {sess.title}
+                        </p>
+                      )}
+
                       {sess.last_prompt_preview && (
-                        <p className="mt-1.5 line-clamp-2 text-xs text-zinc-400">
+                        <p className="mt-1 line-clamp-2 text-xs text-zinc-400">
                           {sess.last_prompt_preview}
                         </p>
                       )}
@@ -1096,7 +1103,9 @@ export function App() {
               <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-sky-500/30 bg-sky-950/20 px-4 py-3">
                 <div className="min-w-0">
                   <div className="flex flex-wrap items-center gap-2">
-                    <span className="text-xs font-semibold text-sky-200">Session Timeline</span>
+                    <span className="text-xs font-semibold text-sky-200">
+                      {selectedSession.title ?? "Session Timeline"}
+                    </span>
                     <SourceBadge
                       sourceId={selectedSession.source_id}
                       sourceType={selectedSession.source_type}
@@ -1354,10 +1363,8 @@ export function App() {
         key={`${playgroundOpen}-${playgroundSessionPrefill}`}
         open={playgroundOpen}
         onClose={() => setPlaygroundOpen(false)}
-        profiles={availableProfiles}
         providers={status?.providers ?? []}
         initialSessionId={playgroundSessionPrefill}
-        initialProfileId={profileFilter || availableProfiles[0] || "example"}
         onSessionResolved={(sid) => setSelectedSessionId(sid)}
       />
     </div>

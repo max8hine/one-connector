@@ -1,6 +1,8 @@
 import fs from "node:fs";
 import path from "node:path";
-import { ProfileIdSchema, type ProfileId } from "@one-connector/contracts";
+import type { ProfileId } from "@one-connector/contracts";
+
+export const GLOBAL_PROFILE_ID: ProfileId = "global";
 
 export interface ResolvedProfile {
   readonly profileId: ProfileId;
@@ -17,30 +19,22 @@ export class ProfileNotFoundError extends Error {
   }
 }
 
-export function resolveProfile(profilesRoot: string, rawProfileId: string): ResolvedProfile {
-  const parsed = ProfileIdSchema.safeParse(rawProfileId);
-  if (!parsed.success) {
-    throw new ProfileNotFoundError(`Invalid profileId: ${rawProfileId}`);
+/**
+ * Resolves the single global profile directory enforced across all projects.
+ */
+export function resolveGlobalProfile(profileDir: string): ResolvedProfile {
+  const resolvedDir = path.resolve(profileDir);
+
+  if (!fs.existsSync(resolvedDir) || !fs.statSync(resolvedDir).isDirectory()) {
+    throw new ProfileNotFoundError(`Global profile directory not found: ${resolvedDir}`);
   }
 
-  const profileId = parsed.data;
-  const resolvedRoot = path.resolve(profilesRoot);
-  const candidateDir = path.resolve(resolvedRoot, profileId);
-
-  if (!candidateDir.startsWith(`${resolvedRoot}${path.sep}`)) {
-    throw new ProfileNotFoundError(`Profile path escapes root: ${profileId}`);
-  }
-
-  if (!fs.existsSync(candidateDir) || !fs.statSync(candidateDir).isDirectory()) {
-    throw new ProfileNotFoundError(`Profile directory not found: ${profileId}`);
-  }
-
-  const agentsCandidate = path.join(candidateDir, "AGENTS.md");
-  const settingsCandidate = path.join(candidateDir, "agy-settings.json");
+  const agentsCandidate = path.join(resolvedDir, "AGENTS.md");
+  const settingsCandidate = path.join(resolvedDir, "agy-settings.json");
 
   return {
-    profileId,
-    dir: candidateDir,
+    profileId: GLOBAL_PROFILE_ID,
+    dir: resolvedDir,
     agentsPath: fs.existsSync(agentsCandidate) ? agentsCandidate : undefined,
     settingsPath: fs.existsSync(settingsCandidate) ? settingsCandidate : undefined,
     allowSystemContext: false,

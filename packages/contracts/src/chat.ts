@@ -1,14 +1,15 @@
 import { z } from "zod";
+import { RequestStatusSchema } from "./admin.ts";
 import {
   MAX_SYSTEM_CONTEXT_CHARS,
   MAX_USER_PROMPT_CHARS,
-  ProfileIdSchema,
   ProviderInstanceIdSchema,
   SessionIdSchema,
 } from "./identifiers.ts";
 
+export const MAX_SESSION_TITLE_CHARS = 60;
+
 export const ChatStreamRequestSchema = z.object({
-  profileId: ProfileIdSchema,
   provider: ProviderInstanceIdSchema,
   userPrompt: z
     .string()
@@ -16,6 +17,7 @@ export const ChatStreamRequestSchema = z.object({
     .min(1, "userPrompt must not be empty")
     .max(MAX_USER_PROMPT_CHARS, `userPrompt must be at most ${MAX_USER_PROMPT_CHARS} characters`),
   sessionId: SessionIdSchema.optional(),
+  generateTitle: z.boolean().optional(),
   systemContext: z
     .string()
     .trim()
@@ -41,6 +43,8 @@ export const StreamErrorCodeSchema = z.enum([
   "TIMEOUT",
   "PROVIDER_ERROR",
   "SESSION_EXPIRED",
+  "SESSION_NOT_FOUND",
+  "SESSION_BUSY",
   "CANCELLED",
   "RATE_LIMITED",
   "CUTOFF",
@@ -54,6 +58,7 @@ export const StreamMetaEventSchema = z.object({
   requestId: z.string().min(1),
   sessionId: SessionIdSchema,
   provider: ProviderInstanceIdSchema,
+  title: z.string().min(1).max(80).optional(),
 });
 
 export const StreamDeltaEventSchema = z.object({
@@ -64,6 +69,7 @@ export const StreamDeltaEventSchema = z.object({
 export const StreamDoneEventSchema = z.object({
   type: z.literal("done"),
   sessionId: SessionIdSchema,
+  title: z.string().min(1).max(80).optional(),
   usage: UsageSchema.optional(),
 });
 
@@ -81,3 +87,27 @@ export const StreamEventSchema = z.discriminatedUnion("type", [
 ]);
 
 export type StreamEvent = z.infer<typeof StreamEventSchema>;
+
+export const SessionTurnSchema = z.object({
+  requestId: z.string().min(1),
+  userPrompt: z.string(),
+  assistantResponse: z.string().nullable(),
+  status: RequestStatusSchema,
+  createdAt: z.string(),
+});
+
+export type SessionTurn = z.infer<typeof SessionTurnSchema>;
+
+export const SessionDetailResponseSchema = z.object({
+  sessionId: SessionIdSchema,
+  provider: ProviderInstanceIdSchema,
+  title: z.string().nullable(),
+  requestCount: z.number().int().nonnegative(),
+  totalInputTokens: z.number().int().nonnegative(),
+  totalOutputTokens: z.number().int().nonnegative(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+  turns: z.array(SessionTurnSchema),
+});
+
+export type SessionDetailResponse = z.infer<typeof SessionDetailResponseSchema>;

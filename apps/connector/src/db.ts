@@ -7,7 +7,9 @@ import type {
   SecurityEventKind,
   SecurityEventRow,
   SecurityState,
+  SessionDetailResponse,
   SessionSummary,
+  SessionTurn,
   SourceSummary,
   SourceType,
   SummaryMetricsResponse,
@@ -19,6 +21,16 @@ export interface SessionRecord {
   readonly profileId: string;
   readonly providerInstanceId: string;
   readonly providerConversationId: string | null;
+  readonly title: string | null;
+}
+
+export interface InsertSessionTurnInput {
+  readonly id: string;
+  readonly sessionId: string;
+  readonly requestId: string;
+  readonly userPrompt: string;
+  readonly assistantResponse: string | null;
+  readonly status: RequestStatus;
 }
 
 export interface InsertRequestLogInput {
@@ -78,8 +90,15 @@ export interface QuerySummaryInput {
 
 export class SessionScopeMismatchError extends Error {
   constructor(sessionId: string) {
-    super(`Session ${sessionId} does not belong to this source/profile/provider scope`);
+    super(`Session ${sessionId} does not belong to this source/provider scope`);
     this.name = "SessionScopeMismatchError";
+  }
+}
+
+export class SessionNotFoundError extends Error {
+  constructor(sessionId: string) {
+    super(`Session ${sessionId} not found`);
+    this.name = "SessionNotFoundError";
   }
 }
 
@@ -132,8 +151,19 @@ export class ConnectorDatabase {
         profile_id TEXT NOT NULL,
         provider_instance_id TEXT NOT NULL,
         provider_conversation_id TEXT,
+        title TEXT,
         created_at TEXT NOT NULL DEFAULT (datetime('now')),
         updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+      );
+
+      CREATE TABLE IF NOT EXISTS session_turns (
+        id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL,
+        request_id TEXT NOT NULL,
+        user_prompt TEXT NOT NULL,
+        assistant_response TEXT,
+        status TEXT NOT NULL,
+        created_at TEXT NOT NULL DEFAULT (datetime('now'))
       );
 
       CREATE TABLE IF NOT EXISTS security_state (
@@ -165,6 +195,7 @@ export class ConnectorDatabase {
       CREATE INDEX IF NOT EXISTS idx_req_logs_source_time ON request_logs(source_id, created_at);
       CREATE INDEX IF NOT EXISTS idx_req_logs_created_at ON request_logs(created_at);
       CREATE INDEX IF NOT EXISTS idx_sec_events_created_at ON security_events(created_at);
+      CREATE INDEX IF NOT EXISTS idx_session_turns_session_id ON session_turns(session_id);
     `);
 
     const columns = this.#db.prepare("PRAGMA table_info(request_logs)").all() as Array<{
@@ -175,6 +206,13 @@ export class ConnectorDatabase {
     }
     if (!columns.some((col) => col.name === "actor_key")) {
       this.#db.exec("ALTER TABLE request_logs ADD COLUMN actor_key TEXT;");
+    }
+
+    const sessionColumns = this.#db.prepare("PRAGMA table_info(sessions)").all() as Array<{
+      name: string;
+    }>;
+    if (!sessionColumns.some((col) => col.name === "title")) {
+      this.#db.exec("ALTER TABLE sessions ADD COLUMN title TEXT;");
     }
   }
 
@@ -188,7 +226,7 @@ export class ConnectorDatabase {
     if (input.requestedSessionId) {
       const row = this.#db
         .prepare(
-          `SELECT session_id, source_id, profile_id, provider_instance_id, provider_conversation_id
+          `SELECT session_id, source_id, profile_id, provider_instance_id, provider_conversation_id, title
            FROM sessions WHERE session_id = ?`,
         )
         .get(input.requestedSessionId) as
@@ -198,32 +236,36 @@ export class ConnectorDatabase {
             profile_id: string;
             provider_instance_id: string;
             provider_conversation_id: string | null;
+            title: string | null;
           }
         | undefined;
 
-      if (row) {
-        if (
-          row.source_id !== input.sourceId ||
-          row.profile_id !== input.profileId ||
-          row.provider_instance_id !== input.providerInstanceId
-        ) {
-          throw new SessionScopeMismatchError(input.requestedSessionId);
-        }
-        return {
-          sessionId: row.session_id,
-          sourceId: row.source_id,
-          profileId: row.profile_id,
-          providerInstanceId: row.provider_instance_id,
-          providerConversationId: row.provider_conversation_id,
-        };
+      if (!row) {
+        throw new SessionNotFoundError(input.requestedSessionId);
       }
+
+      if (
+        row.source_id !== input.sourceId ||
+        row.provider_instance_id !== input.providerInstanceId
+      ) {
+        throw new SessionScopeMismatchError(input.requestedSessionId);
+      }
+
+      return {
+        sessionId: row.session_id,
+        sourceId: row.source_id,
+        profileId: row.profile_id,
+        providerInstanceId: row.provider_instance_id,
+        providerConversationId: row.provider_conversation_id,
+        title: row.title,
+      };
     }
 
-    const sessionId = input.requestedSessionId ?? input.fallbackSessionId;
+    const sessionId = input.fallbackSessionId;
     this.#db
       .prepare(
-        `INSERT INTO sessions (session_id, source_id, profile_id, provider_instance_id, provider_conversation_id)
-         VALUES (?, ?, ?, ?, NULL)`,
+        `INSERT INTO sessions (session_id, source_id, profile_id, provider_instance_id, provider_conversation_id, title)
+         VALUES (?, ?, ?, ?, NULL, NULL)`,
       )
       .run(sessionId, input.sourceId, input.profileId, input.providerInstanceId);
 
@@ -233,6 +275,7 @@ export class ConnectorDatabase {
       profileId: input.profileId,
       providerInstanceId: input.providerInstanceId,
       providerConversationId: null,
+      title: null,
     };
   }
 
@@ -244,6 +287,120 @@ export class ConnectorDatabase {
          WHERE session_id = ?`,
       )
       .run(providerConversationId, sessionId);
+  }
+
+  updateSessionTitle(sessionId: string, title: string): void {
+    this.#db
+      .prepare(
+        `UPDATE sessions
+         SET title = ?, updated_at = datetime('now')
+         WHERE session_id = ?`,
+      )
+      .run(title, sessionId);
+  }
+
+  insertSessionTurn(input: InsertSessionTurnInput): void {
+    this.#db
+      .prepare(
+        `INSERT INTO session_turns (
+           id, session_id, request_id, user_prompt, assistant_response, status
+         ) VALUES (?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        input.id,
+        input.sessionId,
+        input.requestId,
+        input.userPrompt,
+        input.assistantResponse,
+        input.status,
+      );
+  }
+
+  getSessionDetail(input: {
+    readonly sessionId: string;
+    readonly sourceId?: string;
+  }): SessionDetailResponse {
+    const row = this.#db
+      .prepare(
+        `SELECT
+           s.session_id,
+           s.source_id,
+           s.provider_instance_id,
+           s.title,
+           COALESCE(agg.request_count, 0) AS request_count,
+           COALESCE(agg.total_input_tokens, 0) AS total_input_tokens,
+           COALESCE(agg.total_output_tokens, 0) AS total_output_tokens,
+           s.created_at,
+           s.updated_at
+         FROM sessions s
+         LEFT JOIN (
+           SELECT
+             session_id,
+             COUNT(*) AS request_count,
+             COALESCE(SUM(COALESCE(input_tokens, 0)), 0) AS total_input_tokens,
+             COALESCE(SUM(COALESCE(output_tokens, 0)), 0) AS total_output_tokens
+           FROM request_logs
+           WHERE session_id = ?
+           GROUP BY session_id
+         ) agg ON agg.session_id = s.session_id
+         WHERE s.session_id = ?`,
+      )
+      .get(input.sessionId, input.sessionId) as
+      | {
+          session_id: string;
+          source_id: string;
+          provider_instance_id: string;
+          title: string | null;
+          request_count: number;
+          total_input_tokens: number;
+          total_output_tokens: number;
+          created_at: string;
+          updated_at: string;
+        }
+      | undefined;
+
+    if (!row) {
+      throw new SessionNotFoundError(input.sessionId);
+    }
+
+    if (input.sourceId !== undefined && row.source_id !== input.sourceId) {
+      throw new SessionScopeMismatchError(input.sessionId);
+    }
+
+    const turnRows = this.#db
+      .prepare(
+        `SELECT request_id, user_prompt, assistant_response, status, created_at
+         FROM session_turns
+         WHERE session_id = ?
+         ORDER BY rowid ASC`,
+      )
+      .all(input.sessionId) as Array<{
+      request_id: string;
+      user_prompt: string;
+      assistant_response: string | null;
+      status: RequestStatus;
+      created_at: string;
+    }>;
+
+    const turns: SessionTurn[] = turnRows.map((t) => ({
+      requestId: t.request_id,
+      userPrompt: t.user_prompt,
+      assistantResponse: t.assistant_response,
+      status: t.status,
+      createdAt: t.created_at,
+    }));
+
+    return {
+      sessionId: row.session_id,
+      provider: row.provider_instance_id,
+      title: row.title,
+      requestCount: row.request_count,
+      totalInputTokens: row.total_input_tokens,
+      totalOutputTokens: row.total_output_tokens,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+      turns,
+    };
   }
 
   insertRequestLog(input: InsertRequestLogInput): RequestLogRow {
@@ -359,6 +516,7 @@ export class ConnectorDatabase {
            s.profile_id,
            s.provider_instance_id,
            s.provider_conversation_id,
+           s.title,
            COALESCE(agg.request_count, 0) AS request_count,
            COALESCE(agg.success_count, 0) AS success_count,
            COALESCE(agg.error_count, 0) AS error_count,
@@ -648,6 +806,13 @@ export class ConnectorDatabase {
     this.#db
       .prepare(`DELETE FROM request_logs WHERE created_at < datetime('now', ?)`)
       .run(`-${Math.max(1, logRetentionDays)} days`);
+    this.#db
+      .prepare(
+        `DELETE FROM session_turns WHERE session_id IN (
+           SELECT session_id FROM sessions WHERE updated_at < datetime('now', ?)
+         )`,
+      )
+      .run(`-${Math.max(1, sessionTtlDays)} days`);
     this.#db
       .prepare(`DELETE FROM sessions WHERE updated_at < datetime('now', ?)`)
       .run(`-${Math.max(1, sessionTtlDays)} days`);

@@ -12,11 +12,12 @@ import {
 import {
   ProfileNotFoundError,
   type ProviderRegistry,
-  resolveProfile,
+  TitleStreamFilter,
+  resolveGlobalProfile,
   wrapUntrustedPrompt,
 } from "@one-connector/provider-core";
 import type { ConnectorConfig } from "./config.ts";
-import { type ConnectorDatabase, SessionScopeMismatchError } from "./db.ts";
+import { type ConnectorDatabase, SessionNotFoundError, SessionScopeMismatchError } from "./db.ts";
 import type { JobManager } from "./jobManager.ts";
 import type { SecurityGuard } from "./security/securityGuard.ts";
 
@@ -81,7 +82,7 @@ export async function handleChatStreamRequest(
 
   let profile;
   try {
-    profile = resolveProfile(deps.config.profilesDir, req.profileId);
+    profile = resolveGlobalProfile(deps.config.profilesDir);
   } catch (error) {
     if (error instanceof ProfileNotFoundError) {
       return c.json({ error: error.message }, 404);
@@ -118,6 +119,31 @@ export async function handleChatStreamRequest(
       providerInstanceId: instance.instanceId,
     });
   } catch (error) {
+    if (error instanceof SessionNotFoundError) {
+      const notFoundRow = deps.db.insertRequestLog({
+        id: requestId,
+        sourceId: source.sourceId,
+        sourceType: source.sourceType,
+        sourceFeature,
+        actorKey,
+        profileId: profile.profileId,
+        providerInstanceId: instance.instanceId,
+        sessionId: req.sessionId ?? null,
+        status: "error",
+        durationMs: 0,
+        promptPreview,
+        errorMessage: error.message,
+      });
+      deps.jobManager.publishLogCreated(notFoundRow);
+      return c.json(
+        {
+          type: "error",
+          code: "SESSION_NOT_FOUND",
+          message: error.message,
+        },
+        404,
+      );
+    }
     if (error instanceof SessionScopeMismatchError) {
       if (source.sourceType === "tunnel") {
         deps.securityGuard?.recordSessionHijack({
@@ -145,6 +171,34 @@ export async function handleChatStreamRequest(
       return c.json({ error: error.message }, 403);
     }
     throw error;
+  }
+
+  if (deps.jobManager.hasActiveJobForSession(session.sessionId)) {
+    const busyRow = deps.db.insertRequestLog({
+      id: requestId,
+      sourceId: source.sourceId,
+      sourceType: source.sourceType,
+      sourceFeature,
+      actorKey,
+      profileId: profile.profileId,
+      providerInstanceId: instance.instanceId,
+      sessionId: session.sessionId,
+      providerConversationId: session.providerConversationId,
+      status: "busy",
+      durationMs: 0,
+      promptPreview,
+      errorMessage: "Another turn is currently in progress for this session",
+    });
+    deps.jobManager.publishLogCreated(busyRow);
+
+    return c.json(
+      {
+        type: "error",
+        code: "SESSION_BUSY",
+        message: "Another turn is currently in progress for this session.",
+      },
+      409,
+    );
   }
 
   const jobHandle = deps.jobManager.tryAcquire({
@@ -186,7 +240,9 @@ export async function handleChatStreamRequest(
     );
   }
 
-  const wrappedPrompt = wrapUntrustedPrompt(req.userPrompt);
+  const wrappedPrompt = wrapUntrustedPrompt(req.userPrompt, {
+    generateTitle: req.generateTitle,
+  });
   const requestSignal = c.req.raw.signal;
   const onClientAbort = () => {
     deps.jobManager.cancel(jobHandle.id);
@@ -204,6 +260,7 @@ export async function handleChatStreamRequest(
     keepalive.unref();
 
     const startedAt = performance.now();
+    const titleFilter = req.generateTitle ? new TitleStreamFilter() : undefined;
     let providerDurationMs: number | undefined;
     let finalStatus: RequestStatus = "success";
     let terminalJobState: "completed" | "failed" | "cancelled" = "completed";
@@ -212,6 +269,8 @@ export async function handleChatStreamRequest(
     let errorMessage: string | undefined;
     let stderrTail: string | undefined;
     let providerConversationId = session.providerConversationId;
+    let assistantResponse = "";
+    let latestTitle: string | undefined = session.title ?? undefined;
 
     try {
       await sendEvent({
@@ -219,6 +278,7 @@ export async function handleChatStreamRequest(
         requestId,
         sessionId: session.sessionId,
         provider: instance.instanceId,
+        ...(latestTitle ? { title: latestTitle } : {}),
       });
 
       jobHandle.markRunning();
@@ -237,8 +297,23 @@ export async function handleChatStreamRequest(
           providerConversationId = event.providerConversationId;
           deps.db.updateSessionConversationId(session.sessionId, event.providerConversationId);
         } else if (event.type === "delta") {
-          await sendEvent({ type: "delta", text: event.text });
+          const visibleText = titleFilter ? titleFilter.push(event.text) : event.text;
+          if (visibleText.length > 0) {
+            assistantResponse += visibleText;
+            await sendEvent({ type: "delta", text: visibleText });
+          }
         } else if (event.type === "done") {
+          if (titleFilter) {
+            const flushed = titleFilter.flush();
+            if (flushed.trailingText.length > 0) {
+              assistantResponse += flushed.trailingText;
+              await sendEvent({ type: "delta", text: flushed.trailingText });
+            }
+            if (flushed.title) {
+              latestTitle = flushed.title;
+              deps.db.updateSessionTitle(session.sessionId, flushed.title);
+            }
+          }
           providerDurationMs = performance.now() - startedAt;
           usage = event.usage;
           exitCode = event.exitCode;
@@ -248,6 +323,7 @@ export async function handleChatStreamRequest(
           await sendEvent({
             type: "done",
             sessionId: session.sessionId,
+            ...(latestTitle ? { title: latestTitle } : {}),
             usage: event.usage,
           });
         } else if (event.type === "error") {
@@ -292,6 +368,15 @@ export async function handleChatStreamRequest(
       );
 
       jobHandle.finish(terminalJobState);
+
+      deps.db.insertSessionTurn({
+        id: crypto.randomUUID(),
+        sessionId: session.sessionId,
+        requestId,
+        userPrompt: req.userPrompt,
+        assistantResponse: assistantResponse.length > 0 ? assistantResponse : null,
+        status: finalStatus,
+      });
 
       const logRow = deps.db.insertRequestLog({
         id: requestId,

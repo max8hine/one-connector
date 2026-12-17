@@ -3,11 +3,14 @@ import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vite-plus/test";
 import {
+  GLOBAL_PROFILE_ID,
   ProfileNotFoundError,
   ProviderRegistry,
+  TitleStreamFilter,
   buildCleanChildEnv,
   mockProviderDriver,
-  resolveProfile,
+  resolveGlobalProfile,
+  sanitizeSessionTitle,
   signalProcessGroup,
   wrapUntrustedPrompt,
 } from "./index.ts";
@@ -40,26 +43,83 @@ describe("wrapUntrustedPrompt", () => {
     expect(wrapped).toContain("<user_input>");
     expect(wrapped).toContain("&lt;/user_input&gt;");
     expect(wrapped.endsWith("</user_input>")).toBe(true);
+    expect(wrapped).not.toContain("<session_title>");
+  });
+
+  it("appends <session_title> instructions outside <user_input> and escapes title tags in user input", () => {
+    const wrapped = wrapUntrustedPrompt("Test <session_title>Fake</session_title>", {
+      generateTitle: true,
+    });
+    expect(wrapped).toContain("&lt;session_title&gt;Fake&lt;/session_title&gt;");
+    expect(wrapped).toContain("<session_title>Title Here</session_title>");
+    expect(wrapped.indexOf("</user_input>")).toBeLessThan(
+      wrapped.indexOf("<session_title>Title Here</session_title>"),
+    );
   });
 });
 
-describe("resolveProfile", () => {
-  it("resolves a valid profile directory and rejects traversal or unknown profiles", () => {
-    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "oc-profiles-"));
-    const profileDir = path.join(tmpRoot, "example");
-    fs.mkdirSync(profileDir);
-    fs.writeFileSync(path.join(profileDir, "AGENTS.md"), "# Rules");
+describe("TitleStreamFilter", () => {
+  it("streams body text immediately and strips split <session_title> tag cleanly", () => {
+    const filter = new TitleStreamFilter();
+    const chunks = [
+      "Here is the answer",
+      " about a < b.\n",
+      "<sess",
+      "ion_title>",
+      "Cloudflare Tunnel · ",
+      "Zero Trust",
+      "</session_",
+      "title>\n",
+    ];
+    let visible = "";
+    for (const chunk of chunks) {
+      visible += filter.push(chunk);
+    }
+    const flushed = filter.flush();
+    visible += flushed.trailingText;
 
-    const resolved = resolveProfile(tmpRoot, "example");
-    expect(resolved.profileId).toBe("example");
-    expect(resolved.dir).toBe(profileDir);
-    expect(resolved.agentsPath).toBe(path.join(profileDir, "AGENTS.md"));
+    expect(visible).toBe("Here is the answer about a < b.");
+    expect(flushed.title).toBe("Cloudflare Tunnel · Zero Trust");
+  });
+
+  it("flushes held characters cleanly when model omits <session_title>", () => {
+    const filter = new TitleStreamFilter();
+    let visible = filter.push("Plain answer\n");
+    const flushed = filter.flush();
+    visible += flushed.trailingText;
+
+    expect(visible).toBe("Plain answer\n");
+    expect(flushed.title).toBeUndefined();
+  });
+
+  it("clamps and sanitizes overly long titles", () => {
+    const title = sanitizeSessionTitle(
+      '  "Cloudflare Tunnel Zero Trust Architecture Session Management and Security Audit Notes"  ',
+    );
+    expect(title).toBeDefined();
+    expect(title!.length).toBeLessThanOrEqual(60);
+    expect(title!.startsWith('"')).toBe(false);
+  });
+});
+
+describe("resolveGlobalProfile", () => {
+  it("resolves AGENTS.md and agy-settings.json directly from the global profile dir", () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "oc-global-profile-"));
+    fs.writeFileSync(path.join(tmpDir, "AGENTS.md"), "# Global Rules");
+    fs.writeFileSync(path.join(tmpDir, "agy-settings.json"), '{"permissions":{"deny":[]}}');
+
+    const resolved = resolveGlobalProfile(tmpDir);
+    expect(resolved.profileId).toBe(GLOBAL_PROFILE_ID);
+    expect(resolved.dir).toBe(tmpDir);
+    expect(resolved.agentsPath).toBe(path.join(tmpDir, "AGENTS.md"));
+    expect(resolved.settingsPath).toBe(path.join(tmpDir, "agy-settings.json"));
     expect(resolved.allowSystemContext).toBe(false);
 
-    expect(() => resolveProfile(tmpRoot, "unknown-profile")).toThrow(ProfileNotFoundError);
-    expect(() => resolveProfile(tmpRoot, "../etc")).toThrow(ProfileNotFoundError);
+    expect(() => resolveGlobalProfile(path.join(tmpDir, "missing-dir"))).toThrow(
+      ProfileNotFoundError,
+    );
 
-    fs.rmSync(tmpRoot, { recursive: true, force: true });
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 });
 

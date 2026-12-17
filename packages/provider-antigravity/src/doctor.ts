@@ -1,5 +1,5 @@
 import path from "node:path";
-import { resolveProfile, wrapUntrustedPrompt } from "@one-connector/provider-core";
+import { resolveGlobalProfile, wrapUntrustedPrompt } from "@one-connector/provider-core";
 import { antigravityProviderDriver } from "./driver.ts";
 
 async function main() {
@@ -7,10 +7,9 @@ async function main() {
   const profilesDir = process.env.PROFILES_DIR
     ? path.resolve(repoRoot, process.env.PROFILES_DIR)
     : path.join(repoRoot, "profiles");
-  const profileId = process.argv[2] ?? "example";
 
-  console.log(`[doctor:antigravity] Checking profile "${profileId}" in ${profilesDir}...`);
-  const profile = resolveProfile(profilesDir, profileId);
+  console.log(`[doctor:antigravity] Checking global profile in ${profilesDir}...`);
+  const profile = resolveGlobalProfile(profilesDir);
 
   const instance = antigravityProviderDriver.create({
     instanceId: "antigravity",

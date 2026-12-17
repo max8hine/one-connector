@@ -131,10 +131,10 @@ export function subscribeAdminEvents(handlers: {
 
 export async function streamPlaygroundTurn(
   input: {
-    profileId: string;
     provider: string;
     userPrompt: string;
     sessionId?: string;
+    generateTitle?: boolean;
   },
   callbacks: {
     signal?: AbortSignal;

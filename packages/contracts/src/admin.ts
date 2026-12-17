@@ -97,6 +97,7 @@ export const SessionSummarySchema = z.object({
   profile_id: z.string(),
   provider_instance_id: z.string(),
   provider_conversation_id: z.string().nullable(),
+  title: z.string().nullable(),
   request_count: z.number().int().nonnegative(),
   success_count: z.number().int().nonnegative(),
   error_count: z.number().int().nonnegative(),
@@ -115,7 +116,6 @@ export const AdminStatusResponseSchema = z.object({
   activeJobs: z.number().int().nonnegative(),
   maxConcurrentJobs: z.number().int().positive(),
   providers: z.array(ProviderStatusSnapshotSchema),
-  profiles: z.array(z.string()),
 });
 
 export type AdminStatusResponse = z.infer<typeof AdminStatusResponseSchema>;

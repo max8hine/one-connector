@@ -6,10 +6,8 @@ import { streamPlaygroundTurn } from "../api";
 interface PlaygroundDrawerProps {
   open: boolean;
   onClose: () => void;
-  profiles: string[];
   providers: ProviderStatusSnapshot[];
   initialSessionId?: string;
-  initialProfileId?: string;
   initialProvider?: string;
   onSessionResolved?: (sessionId: string) => void;
 }
@@ -17,23 +15,21 @@ interface PlaygroundDrawerProps {
 export function PlaygroundDrawer({
   open,
   onClose,
-  profiles,
   providers,
   initialSessionId = "",
-  initialProfileId = "",
   initialProvider = "",
   onSessionResolved,
 }: PlaygroundDrawerProps) {
-  const defaultProfile = initialProfileId || profiles[0] || "example";
   const defaultProvider =
     initialProvider ||
     providers.find((p) => p.status === "ready")?.instanceId ||
     providers[0]?.instanceId ||
     "antigravity";
 
-  const [profileId, setProfileId] = useState(defaultProfile);
   const [provider, setProvider] = useState(defaultProvider);
   const [sessionId, setSessionId] = useState(initialSessionId);
+  const [generateTitle, setGenerateTitle] = useState(true);
+  const [sessionTitle, setSessionTitle] = useState<string | null>(null);
   const [userPrompt, setUserPrompt] = useState("");
   const [output, setOutput] = useState("");
   const [metaText, setMetaText] = useState<string | null>(null);
@@ -57,21 +53,23 @@ export function PlaygroundDrawer({
     try {
       await streamPlaygroundTurn(
         {
-          profileId,
           provider,
           userPrompt: userPrompt.trim(),
           sessionId: sessionId.trim() || undefined,
+          generateTitle,
         },
         {
           signal: controller.signal,
           onEvent: (event) => {
             if (event.type === "meta") {
               setSessionId(event.sessionId);
+              if (event.title) setSessionTitle(event.title);
               setMetaText(`request=${event.requestId} • session=${event.sessionId}`);
               onSessionResolved?.(event.sessionId);
             } else if (event.type === "delta") {
               setOutput((prev) => prev + event.text);
             } else if (event.type === "done") {
+              if (event.title) setSessionTitle(event.title);
               const usage = event.usage
                 ? ` • tokens ${event.usage.inputTokens ?? 0} in / ${event.usage.outputTokens ?? 0} out`
                 : "";
@@ -105,8 +103,8 @@ export function PlaygroundDrawer({
             <div>
               <h2 className="text-sm font-semibold text-zinc-100">Local Playground</h2>
               <p className="text-xs text-zinc-400">
-                Calls <code className="text-zinc-300">POST /admin/playground/stream</code> (tagged{" "}
-                <code className="text-zinc-300">local-playground</code>)
+                Calls <code className="text-zinc-300">POST /admin/playground/stream</code> (global
+                profile enforced)
               </p>
             </div>
           </div>
@@ -121,22 +119,7 @@ export function PlaygroundDrawer({
         </div>
 
         <form onSubmit={handleRun} className="flex flex-col gap-3 border-b border-zinc-800 p-5">
-          <div className="grid grid-cols-2 gap-3">
-            <label className="flex flex-col gap-1 text-xs text-zinc-400">
-              <span>Profile</span>
-              <select
-                value={profileId}
-                onChange={(e) => setProfileId(e.target.value)}
-                className="rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-100 outline-none focus:border-emerald-500"
-              >
-                {(profiles.length > 0 ? profiles : ["example"]).map((p) => (
-                  <option key={p} value={p}>
-                    {p}
-                  </option>
-                ))}
-              </select>
-            </label>
-
+          <div className="grid grid-cols-2 items-end gap-3">
             <label className="flex flex-col gap-1 text-xs text-zinc-400">
               <span>Provider</span>
               <select
@@ -154,15 +137,28 @@ export function PlaygroundDrawer({
                 ))}
               </select>
             </label>
+
+            <label className="flex cursor-pointer items-center gap-2 rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-300">
+              <input
+                type="checkbox"
+                checked={generateTitle}
+                onChange={(e) => setGenerateTitle(e.target.checked)}
+                className="h-3.5 w-3.5 accent-emerald-500"
+              />
+              <span>Generate title (LLM)</span>
+            </label>
           </div>
 
           <label className="flex flex-col gap-1 text-xs text-zinc-400">
             <div className="flex items-center justify-between">
-              <span>Session ID (optional — keeps conversation context)</span>
+              <span>Session ID (optional — target existing session)</span>
               {sessionId && (
                 <button
                   type="button"
-                  onClick={() => setSessionId("")}
+                  onClick={() => {
+                    setSessionId("");
+                    setSessionTitle(null);
+                  }}
                   className="text-[11px] text-zinc-400 hover:text-zinc-200"
                 >
                   New session
@@ -177,6 +173,13 @@ export function PlaygroundDrawer({
               className="rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 font-mono text-xs text-zinc-100 placeholder:text-zinc-600 outline-none focus:border-emerald-500"
             />
           </label>
+
+          {sessionTitle && (
+            <div className="rounded-md border border-emerald-500/25 bg-emerald-950/20 px-2.5 py-1.5 text-xs text-emerald-200">
+              <span className="text-zinc-400">Title: </span>
+              <span className="font-medium">{sessionTitle}</span>
+            </div>
+          )}
 
           <label className="flex flex-col gap-1 text-xs text-zinc-400">
             <span>Prompt</span>

@@ -63,6 +63,11 @@ export const mockProviderDriver: ProviderDriver<MockDriverConfig> = {
         yield { type: "conversation", providerConversationId: conversationId };
 
         const chunks = ["Hello ", "from ", "OneConnector ", "mock ", "provider."];
+        if (input.wrappedPrompt.includes("<session_title>")) {
+          const isFollowUp = Boolean(input.providerConversationId);
+          const mockTitle = isFollowUp ? "Mock Follow-Up · Updated Context" : "Mock Context Title";
+          chunks.push("\n<session_", `title>${mockTitle}</session_title>`);
+        }
         let totalChars = 0;
 
         for (const chunk of chunks) {

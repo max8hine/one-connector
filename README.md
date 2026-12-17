@@ -34,11 +34,11 @@ Built with **TypeScript**, **Hono**, **Zod**, **Node `node:sqlite`**, and **Vite
 Running an AI CLI on your own machine behind Cloudflare Tunnel lets edge Workers or static sites stream responses without managing GPU servers or third-party proxy fees—but exposing a local CLI directly is risky. `OneConnector` adds the thin safety and observability layer in between:
 
 - **Dual-Port Isolation (Loopback Only):**
-  - `127.0.0.1:4310` (**Tunnel API**) — mapped to Cloudflare Tunnel (`/health`, `/v1/chat/stream`).
-  - `127.0.0.1:4311` (**Admin API**) — local-only (`/admin/summary`, `/admin/logs`, `/admin/jobs`, `/admin/events`, `/admin/playground/stream`), never exposed through the tunnel.
+  - `127.0.0.1:4310` (**Tunnel API**) — mapped to Cloudflare Tunnel (`/health`, `/v1/chat/stream`, `/v1/sessions/:sessionId`).
+  - `127.0.0.1:4311` (**Admin API**) — local-only (`/admin/summary`, `/admin/logs`, `/admin/sessions`, `/admin/jobs`, `/admin/events`, `/admin/playground/stream`), never exposed through the tunnel.
 - **Fail-Closed Zero Trust Auth:** Verifies `Cf-Access-Jwt-Assertion` signatures via Cloudflare Access JWKS (`jose`) and maps Service Token `common_name` values to caller labels (`SOURCE_MAP`)—never falling back to local Bearer keys when an Access header is present.
-- **Profile & Subprocess Sandboxing:**
-  - Profiles live in `profiles/<profileId>/` with `AGENTS.md` instructions and locked-down CLI permissions (`agy-settings.json`), validated against path traversal.
+- **Global Profile & Subprocess Sandboxing:**
+  - A single global profile in `profiles/` (`AGENTS.md` + locked-down `agy-settings.json`) is enforced across all client apps—callers cannot override or select another profile.
   - Child processes receive only an allowlisted environment (`PATH`, `HOME`, explicit overrides)—host secrets never bleed into CLI subprocesses.
   - Untrusted user prompts are fenced in `<user_input>...</user_input>` with literal delimiter tags escaped.
 - **Pluggable Provider Seam:** `ProviderDriver` / `ProviderInstance` separation in `@one-connector/provider-core` lets new CLI or ACP drivers drop in without touching server routing. Includes a dev-only `mock` driver (`ENABLE_MOCK_PROVIDER=true`).
@@ -128,23 +128,28 @@ curl http://127.0.0.1:4310/health
 curl -N -X POST http://127.0.0.1:4310/v1/chat/stream \
   -H "Content-Type: application/json" \
   -H "Authorization: Bearer <YOUR_LOCAL_API_KEY>" \
-  -d '{"profileId":"example","provider":"mock","userPrompt":"Hello!"}'
+  -d '{"provider":"mock","userPrompt":"Hello!","generateTitle":true}'
 ```
 
 ## HTTP / SSE Wire Contract
 
 ### `POST /v1/chat/stream`
 
+Creates a new session (when `sessionId` is omitted) or continues an existing session (when `sessionId` is provided). Unknown `sessionId` values return **`404`** (`SESSION_NOT_FOUND`); concurrent turns on the same session return **`409`** (`SESSION_BUSY`).
+
 **Request JSON:**
 
 ```json
 {
-  "profileId": "example",
   "provider": "antigravity",
   "userPrompt": "What services do you offer?",
-  "sessionId": "optional-oneconnector-session-uuid"
+  "sessionId": "optional-existing-session-uuid",
+  "generateTitle": true
 }
 ```
+
+- `sessionId` _(optional)_ — omit to start a new session; pass an existing UUID to continue that thread.
+- `generateTitle` _(optional, default `false`)_ — opt-in LLM title generation. Returns an updated `title` (≤ 60 chars, keyword-style for dense multi-topic context) in the `done` SSE event and persists it on the session without leaking tags into streamed `delta` text.
 
 Optional headers:
 
@@ -156,10 +161,36 @@ Optional headers:
 **Response (`Content-Type: text/event-stream`):**
 
 ```json
-{ "type": "meta", "requestId": "...", "sessionId": "uuid", "provider": "antigravity" }
+{ "type": "meta", "requestId": "...", "sessionId": "uuid", "provider": "antigravity", "title": "Previous Title" }
 { "type": "delta", "text": "We offer..." }
-{ "type": "done", "sessionId": "uuid", "usage": { "inputTokens": 120, "outputTokens": 45 } }
-{ "type": "error", "code": "BUSY" | "TIMEOUT" | "PROVIDER_ERROR" | "SESSION_EXPIRED" | "CANCELLED" | "RATE_LIMITED" | "CUTOFF" | "UNSAFE_PROMPT", "message": "..." }
+{ "type": "done", "sessionId": "uuid", "title": "Updated Context Title", "usage": { "inputTokens": 120, "outputTokens": 45 } }
+{ "type": "error", "code": "BUSY" | "TIMEOUT" | "PROVIDER_ERROR" | "SESSION_EXPIRED" | "SESSION_NOT_FOUND" | "SESSION_BUSY" | "CANCELLED" | "RATE_LIMITED" | "CUTOFF" | "UNSAFE_PROMPT", "message": "..." }
+```
+
+### `GET /v1/sessions/:sessionId`
+
+Retrieves a past session's metadata (including the latest `title` and token totals) and its ordered conversation `turns` (`userPrompt` + clean `assistantResponse`). Strictly scoped to the authenticated `sourceId` (`403` on cross-source access, `404` if not found).
+
+```json
+{
+  "sessionId": "uuid",
+  "provider": "antigravity",
+  "title": "Cloudflare Tunnel · Zero Trust",
+  "requestCount": 2,
+  "totalInputTokens": 240,
+  "totalOutputTokens": 90,
+  "createdAt": "2026-12-17 04:00:00",
+  "updatedAt": "2026-12-17 04:01:00",
+  "turns": [
+    {
+      "requestId": "...",
+      "userPrompt": "Explain Cloudflare Tunnel",
+      "assistantResponse": "Cloudflare Tunnel creates...",
+      "status": "success",
+      "createdAt": "2026-12-17 04:00:05"
+    }
+  ]
+}
 ```
 
 ### `GET /health`
@@ -188,9 +219,9 @@ Any backend or edge app (Cloudflare Worker, Next.js API route, Hono service, etc
 ```ts
 export async function streamFromOneConnector(params: {
   baseUrl: string; // e.g. "https://connector.example.com" or "http://127.0.0.1:4310"
-  profileId: string;
   userPrompt: string;
   sessionId?: string;
+  generateTitle?: boolean;
   endUserId?: string;
   endUserIp?: string;
   cfAccessClientId?: string;
@@ -198,7 +229,17 @@ export async function streamFromOneConnector(params: {
   bearerToken?: string;
   signal?: AbortSignal;
   onDelta: (text: string) => void;
-  onMeta?: (meta: { requestId: string; sessionId: string; provider: string }) => void;
+  onMeta?: (meta: {
+    requestId: string;
+    sessionId: string;
+    provider: string;
+    title?: string;
+  }) => void;
+  onDone?: (done: {
+    sessionId: string;
+    title?: string;
+    usage?: { inputTokens?: number; outputTokens?: number };
+  }) => void;
 }) {
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
@@ -221,10 +262,10 @@ export async function streamFromOneConnector(params: {
     headers,
     signal: params.signal,
     body: JSON.stringify({
-      profileId: params.profileId,
       provider: "antigravity",
       userPrompt: params.userPrompt,
       ...(params.sessionId ? { sessionId: params.sessionId } : {}),
+      ...(params.generateTitle ? { generateTitle: true } : {}),
     }),
   });
 
@@ -248,17 +289,19 @@ export async function streamFromOneConnector(params: {
     for (const line of lines) {
       if (!line.startsWith("data:")) continue;
       const event = JSON.parse(line.slice(5).trim()) as
-        | { type: "meta"; requestId: string; sessionId: string; provider: string }
+        | { type: "meta"; requestId: string; sessionId: string; provider: string; title?: string }
         | { type: "delta"; text: string }
         | {
             type: "done";
             sessionId: string;
+            title?: string;
             usage?: { inputTokens?: number; outputTokens?: number };
           }
         | { type: "error"; code: string; message: string };
 
       if (event.type === "meta") params.onMeta?.(event);
       else if (event.type === "delta") params.onDelta(event.text);
+      else if (event.type === "done") params.onDone?.(event);
       else if (event.type === "error") throw new Error(`${event.code}: ${event.message}`);
     }
   }
@@ -270,32 +313,36 @@ export async function streamFromOneConnector(params: {
 Paste this prompt into your AI coding assistant inside any client repo to wire it up to `OneConnector` cleanly:
 
 ```text
-Integrate this app with OneConnector (`POST ${ONECONNECTOR_URL}/v1/chat/stream`) as a streaming backend proxy:
+Integrate this app with OneConnector (`POST ${ONECONNECTOR_URL}/v1/chat/stream` and `GET ${ONECONNECTOR_URL}/v1/sessions/:sessionId`) as a streaming backend proxy:
 
-1. Never call OneConnector directly from browser client code. Route requests through a server/Worker endpoint (e.g. `POST /api/ai`).
+1. Never call OneConnector directly from browser client code. Route requests through a server/Worker endpoint (e.g. `POST /api/ai` and `GET /api/ai/sessions/:sessionId`).
 2. Load credentials from environment/secrets:
    - Local dev (`ONECONNECTOR_URL=http://127.0.0.1:4310`): send `Authorization: Bearer ${ONECONNECTOR_API_KEY}`.
    - Production (`ONECONNECTOR_URL=https://connector.example.com`): send `CF-Access-Client-Id` and `CF-Access-Client-Secret` (plus `Authorization: Bearer` if `TUNNEL_API_KEY` is configured).
 3. Forward `X-Request-Id` (UUID), `X-Source-Feature` (e.g. `"chat-widget"`), and visitor identity headers `X-End-User-Id` and/or `X-End-User-Ip` (e.g. from `CF-Connecting-IP`) for per-user rate limiting.
-4. Send JSON `{ "profileId": "<your-profile-id>", "provider": "antigravity", "userPrompt": "...", "sessionId": "..." }` (omit `sessionId` on the first turn).
+4. Send JSON `{ "provider": "antigravity", "userPrompt": "...", "sessionId": "...", "generateTitle": true }`:
+   - Do NOT send `profileId` (OneConnector enforces a single global profile server-side).
+   - Omit `sessionId` on the first turn to create a new session.
+   - Pass an existing `sessionId` UUID on follow-up turns (unknown IDs return HTTP `404` `SESSION_NOT_FOUND`; concurrent turns on the same session return HTTP `409` `SESSION_BUSY`).
+   - Pass `generateTitle: true` when you want OneConnector to return an updated context-based `title` in `done.title` (and `meta.title` on subsequent turns).
 5. Stream the `text/event-stream` response through to the UI and parse `data:` JSON events (`meta`, `delta`, `done`, `error`):
-   - Persist `meta.sessionId` / `done.sessionId` in client state for multi-turn follow-ups.
-   - If `error.code === "SESSION_EXPIRED"`, clear the cached `sessionId` and start a fresh turn.
-   - Handle HTTP `429` (`BUSY` / `RATE_LIMITED`) and `503` (`CUTOFF`) gracefully, and wire an `AbortController` so user cancellation aborts the upstream fetch (which terminates the local CLI process).
+   - Persist `meta.sessionId` / `done.sessionId` and `done.title` in client state.
+   - Use `GET ${ONECONNECTOR_URL}/v1/sessions/:sessionId` (with the same auth headers) to reload past `title` and conversation `turns` when reopening a thread.
+   - If HTTP `404` (`SESSION_NOT_FOUND`) or `error.code === "SESSION_EXPIRED"`, clear the cached `sessionId` and start a fresh turn.
+   - Handle HTTP `409` (`SESSION_BUSY`), `429` (`BUSY` / `RATE_LIMITED`), and `503` (`CUTOFF`) gracefully, and wire an `AbortController` so user cancellation aborts the upstream fetch.
 ```
 
-## Multi-Project Profiles
+## Global Profile
 
-Each client application gets its own folder under `profiles/<profileId>/` (only `profiles/example/` is tracked in git; custom profiles are git-ignored by default):
+All client applications share a single enforced global profile under `profiles/`:
 
 ```text
 profiles/
-└── my-app/
-    ├── AGENTS.md           # Persona and strict domain rules
-    └── agy-settings.json   # Locked-down CLI permissions (deny shell/write)
+├── AGENTS.md           # Global persona and strict safety rules
+└── agy-settings.json   # Locked-down CLI permissions (deny shell/write)
 ```
 
-Sessions (`sessionId`) are bound to `(source_id, profile_id, provider_instance_id)` in SQLite—cross-project or cross-source resume attempts are rejected with `403`.
+Sessions (`sessionId`) are bound to `(source_id, provider_instance_id)` in SQLite—cross-source resume or read attempts are rejected with `403`.
 
 ## Cloudflare Tunnel & Zero Trust Setup
 

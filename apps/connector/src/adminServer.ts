@@ -6,10 +6,11 @@ import { streamSSE } from "hono/streaming";
 import {
   type AdminSecurityResponse,
   type AdminStatusResponse,
-  ProfileIdSchema,
   RequestStatusSchema,
+  SessionIdSchema,
 } from "@one-connector/contracts";
-import { resolveProfile } from "@one-connector/provider-core";
+import { resolveGlobalProfile } from "@one-connector/provider-core";
+import { SessionNotFoundError } from "./db.ts";
 import { SecurityGuard } from "./security/securityGuard.ts";
 import { handleChatStreamRequest, type StreamDeps } from "./streamExecution.ts";
 
@@ -32,18 +33,6 @@ const CONTENT_TYPES: Readonly<Record<string, string>> = {
   ".map": "application/json; charset=utf-8",
 };
 
-function listProfileIds(profilesDir: string): string[] {
-  try {
-    return fs
-      .readdirSync(profilesDir, { withFileTypes: true })
-      .filter((entry) => entry.isDirectory() && ProfileIdSchema.safeParse(entry.name).success)
-      .map((entry) => entry.name)
-      .sort();
-  } catch {
-    return [];
-  }
-}
-
 export function createAdminApp(deps: AdminServerDeps): Hono {
   const app = new Hono();
   const startedAtMs = deps.startedAtMs ?? Date.now();
@@ -61,7 +50,6 @@ export function createAdminApp(deps: AdminServerDeps): Hono {
       activeJobs: deps.jobManager.activeCount,
       maxConcurrentJobs: deps.jobManager.maxConcurrentJobs,
       providers: deps.registry.getCachedSnapshots(),
-      profiles: listProfileIds(deps.config.profilesDir),
     };
     return c.json(response);
   });
@@ -156,6 +144,23 @@ export function createAdminApp(deps: AdminServerDeps): Hono {
     return c.json({ sessions, limit, offset });
   });
 
+  app.get("/admin/sessions/:sessionId", (c) => {
+    const parsedId = SessionIdSchema.safeParse(c.req.param("sessionId"));
+    if (!parsedId.success) {
+      return c.json({ error: "Invalid sessionId: must be a valid UUID" }, 400);
+    }
+
+    try {
+      const detail = deps.db.getSessionDetail({ sessionId: parsedId.data });
+      return c.json(detail);
+    } catch (error) {
+      if (error instanceof SessionNotFoundError) {
+        return c.json({ error: error.message }, 404);
+      }
+      throw error;
+    }
+  });
+
   app.get("/admin/jobs", (c) => {
     return c.json({
       activeCount: deps.jobManager.activeCount,
@@ -180,10 +185,9 @@ export function createAdminApp(deps: AdminServerDeps): Hono {
       return c.json({ error: `Provider instance not found: ${id}` }, 404);
     }
 
-    const profileId = c.req.query("profile") ?? "example";
     let profileDir: string;
     try {
-      profileDir = resolveProfile(deps.config.profilesDir, profileId).dir;
+      profileDir = resolveGlobalProfile(deps.config.profilesDir).dir;
     } catch {
       profileDir = deps.config.profilesDir;
     }

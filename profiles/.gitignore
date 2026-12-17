@@ -1,5 +1,0 @@
-# Ignore local project-specific profiles so business prompts stay private.
-*
-!.gitignore
-!example/
-!example/**
