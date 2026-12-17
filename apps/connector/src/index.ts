@@ -1,0 +1,121 @@
+import fs from "node:fs";
+import path from "node:path";
+import { serve } from "@hono/node-server";
+import { antigravityProviderDriver } from "@one-connector/provider-antigravity";
+import { ProviderRegistry, mockProviderDriver } from "@one-connector/provider-core";
+import { createAdminApp } from "./adminServer.ts";
+import { AuthService } from "./auth.ts";
+import { loadConfig } from "./config.ts";
+import { ConnectorDatabase } from "./db.ts";
+import { JobManager } from "./jobManager.ts";
+import { createTunnelApp } from "./tunnelServer.ts";
+
+async function main() {
+  const config = loadConfig();
+  const startedAtMs = Date.now();
+
+  const db = new ConnectorDatabase(config.dbPath);
+  db.pruneExpired(config.logRetentionDays, config.sessionTtlDays);
+
+  const registry = new ProviderRegistry();
+  registry.registerDriver(antigravityProviderDriver);
+  registry.registerInstance({
+    instanceId: "antigravity",
+    driverKind: "antigravity",
+    timeoutMs: config.defaultTurnTimeoutMs,
+    defaultModel: config.agyDefaultModel,
+    config: {
+      binaryPath: config.agyBinaryPath,
+      defaultModel: config.agyDefaultModel,
+      extraArgs: [],
+    },
+  });
+
+  if (config.enableMockProvider) {
+    registry.registerDriver(mockProviderDriver);
+    registry.registerInstance({
+      instanceId: "mock",
+      driverKind: "mock",
+      timeoutMs: config.defaultTurnTimeoutMs,
+      config: { chunkDelayMs: 15 },
+    });
+  }
+
+  await registry.refreshPassiveSnapshots();
+
+  const jobManager = new JobManager({
+    maxConcurrentJobs: config.maxConcurrentJobs,
+  });
+
+  const auth = new AuthService({
+    localApiKey: config.localApiKey,
+    tunnelApiKey: config.tunnelApiKey,
+    cfAccessTeamDomain: config.cfAccessTeamDomain,
+    cfAccessAud: config.cfAccessAud,
+    sourceMap: config.sourceMap,
+  });
+
+  const tunnelApp = createTunnelApp({
+    config,
+    db,
+    registry,
+    jobManager,
+    auth,
+    startedAtMs,
+  });
+
+  const adminApp = createAdminApp({
+    config,
+    db,
+    registry,
+    jobManager,
+  });
+
+  const tunnelServer = serve({
+    fetch: tunnelApp.fetch,
+    hostname: "127.0.0.1",
+    port: config.tunnelPort,
+  });
+
+  const adminServer = serve({
+    fetch: adminApp.fetch,
+    hostname: "127.0.0.1",
+    port: config.adminPort,
+  });
+
+  console.log(`[one-connector] Tunnel API listening on http://127.0.0.1:${config.tunnelPort}`);
+  console.log(`[one-connector] Admin API  listening on http://127.0.0.1:${config.adminPort}`);
+
+  const pidPath = path.join(path.dirname(config.dbPath), "connector.pid");
+  if (config.dbPath !== ":memory:") {
+    fs.writeFileSync(pidPath, String(process.pid), "utf8");
+  }
+
+  const cleanupPid = () => {
+    try {
+      if (
+        fs.existsSync(pidPath) &&
+        fs.readFileSync(pidPath, "utf8").trim() === String(process.pid)
+      ) {
+        fs.unlinkSync(pidPath);
+      }
+    } catch {
+      // Best-effort cleanup.
+    }
+  };
+
+  const shutdown = (signal: string) => {
+    console.log(`[one-connector] Received ${signal}, shutting down...`);
+    jobManager.shutdown();
+    tunnelServer.close();
+    adminServer.close();
+    db.close();
+    cleanupPid();
+    process.exit(0);
+  };
+
+  process.on("SIGINT", () => shutdown("SIGINT"));
+  process.on("SIGTERM", () => shutdown("SIGTERM"));
+}
+
+await main();

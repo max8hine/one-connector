@@ -1,0 +1,21 @@
+{
+  "name": "@one-connector/connector",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "node --watch --env-file-if-exists=../../.env src/index.ts",
+    "start": "node --env-file-if-exists=../../.env src/index.ts",
+    "typecheck": "tsc --noEmit",
+    "build": "tsc --noEmit",
+    "test": "vp test run"
+  },
+  "dependencies": {
+    "@hono/node-server": "^1.14.1",
+    "@one-connector/contracts": "workspace:*",
+    "@one-connector/provider-antigravity": "workspace:*",
+    "@one-connector/provider-core": "workspace:*",
+    "hono": "^4.7.6",
+    "jose": "^6.0.11"
+  }
+}

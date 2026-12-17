@@ -1,0 +1,10 @@
+node_modules/
+dist/
+data/
+.env
+.env.local
+.vite-plus/
+*.log
+.DS_Store
+profiles/**/.gemini/
+profiles/**/.agents/

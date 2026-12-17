@@ -1,0 +1,33 @@
+{
+  "name": "one-connector",
+  "version": "0.1.0",
+  "private": true,
+  "description": "A connector layer that exposes local AI agent CLIs behind Cloudflare Tunnel as protected Zero-Trust endpoints for authorized apps.",
+  "license": "MIT",
+  "author": "maxshine",
+  "type": "module",
+  "scripts": {
+    "prepare": "vp config --no-agent",
+    "dev": "pnpm --filter @one-connector/connector dev",
+    "start": "pnpm --filter @one-connector/connector start",
+    "start:tunnel": "cf tunnels run \"${CLOUDFLARED_TUNNEL_NAME:-one-connector}\"",
+    "stop": "node scripts/stop.ts",
+    "doctor:antigravity": "pnpm --filter @one-connector/provider-antigravity run doctor",
+    "check": "vp check",
+    "fmt": "vp fmt",
+    "fmt:check": "vp fmt --check",
+    "lint": "vp lint",
+    "typecheck": "pnpm -r typecheck",
+    "test": "vp test run",
+    "build": "vp run -r build"
+  },
+  "devDependencies": {
+    "@types/node": "^24.12.4",
+    "typescript": "^5.8.3",
+    "vite-plus": "^1.10.0"
+  },
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "packageManager": "pnpm@12.29.0"
+}
