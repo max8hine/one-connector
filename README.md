@@ -1,8 +1,29 @@
 # OneConnector
 
-A lightweight, self-hosted bridge that safely exposes local AI CLIs (starting with Antigravity `agy`) to Cloudflare Workers and web apps over **Cloudflare Tunnel** and **Cloudflare Access**.
+A connector layer that exposes local AI agent CLIs behind **Cloudflare Tunnel** as protected Zero-Trust endpoints for authorized apps.
 
 Built with **TypeScript**, **Hono**, **Zod**, **Node `node:sqlite`**, and **Vite+ (`vp`)**.
+
+## Table of Contents
+
+- [Supported Agents](#supported-agents)
+- [Why OneConnector?](#why-oneconnector)
+- [Architecture](#architecture)
+- [Requirements](#requirements)
+- [Quick Start](#quick-start)
+- [Running Locally](#running-locally)
+- [HTTP / SSE Wire Contract](#http--sse-wire-contract)
+- [Multi-Project Profiles](#multi-project-profiles)
+- [Cloudflare Tunnel & Zero Trust Setup](#cloudflare-tunnel--zero-trust-setup)
+- [License](#license)
+
+## Supported Agents
+
+| Agent                       | Provider ID   | Status             | Notes                                                         |
+| --------------------------- | ------------- | ------------------ | ------------------------------------------------------------- |
+| **Antigravity CLI (`agy`)** | `antigravity` | ✅ Supported       | NDJSON streaming, `--sandbox`, session resume                 |
+| **Claude Code (`claude`)**  | `claude-code` | 🚧 Planned         | Driver seam ready in `@one-connector/provider-core`           |
+| **Mock Driver (dev/test)**  | `mock`        | ✅ Supported (dev) | Deterministic offline streaming (`ENABLE_MOCK_PROVIDER=true`) |
 
 ## Why OneConnector?
 
@@ -43,7 +64,7 @@ apps/connector                 Dual-port Hono server (:4310 Tunnel API, :4311 Ad
 ## Quick Start
 
 ```bash
-git clone <your-repo-url>
+git clone https://github.com/max8hine/one-connector.git
 cd one-connector
 cp .env.example .env
 pnpm install
