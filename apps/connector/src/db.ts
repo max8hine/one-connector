@@ -25,6 +25,7 @@ export interface InsertRequestLogInput {
   readonly profileId: string;
   readonly providerInstanceId: string;
   readonly sessionId?: string | null;
+  readonly providerConversationId?: string | null;
   readonly status: RequestStatus;
   readonly exitCode?: number | null;
   readonly durationMs: number;
@@ -86,6 +87,7 @@ export class ConnectorDatabase {
         profile_id TEXT NOT NULL,
         provider_instance_id TEXT NOT NULL,
         session_id TEXT,
+        provider_conversation_id TEXT,
         status TEXT NOT NULL,
         exit_code INTEGER,
         duration_ms INTEGER NOT NULL,
@@ -110,6 +112,13 @@ export class ConnectorDatabase {
       CREATE INDEX IF NOT EXISTS idx_req_logs_source_time ON request_logs(source_id, created_at);
       CREATE INDEX IF NOT EXISTS idx_req_logs_created_at ON request_logs(created_at);
     `);
+
+    const columns = this.#db.prepare("PRAGMA table_info(request_logs)").all() as Array<{
+      name: string;
+    }>;
+    if (!columns.some((col) => col.name === "provider_conversation_id")) {
+      this.#db.exec("ALTER TABLE request_logs ADD COLUMN provider_conversation_id TEXT;");
+    }
   }
 
   resolveOrCreateSession(input: {
@@ -185,9 +194,9 @@ export class ConnectorDatabase {
       .prepare(
         `INSERT INTO request_logs (
            id, source_id, source_type, source_feature, profile_id, provider_instance_id,
-           session_id, status, exit_code, duration_ms, input_tokens, output_tokens,
-           prompt_preview, error_message, stderr_tail
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           session_id, provider_conversation_id, status, exit_code, duration_ms,
+           input_tokens, output_tokens, prompt_preview, error_message, stderr_tail
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         input.id,
@@ -197,6 +206,7 @@ export class ConnectorDatabase {
         input.profileId,
         input.providerInstanceId,
         input.sessionId ?? null,
+        input.providerConversationId ?? null,
         input.status,
         input.exitCode ?? null,
         Math.max(0, Math.round(input.durationMs)),
@@ -231,8 +241,8 @@ export class ConnectorDatabase {
     const rows = this.#db
       .prepare(
         `SELECT id, source_id, source_type, source_feature, profile_id, provider_instance_id,
-                session_id, status, exit_code, duration_ms, input_tokens, output_tokens,
-                prompt_preview, error_message, stderr_tail, created_at
+                session_id, provider_conversation_id, status, exit_code, duration_ms,
+                input_tokens, output_tokens, prompt_preview, error_message, stderr_tail, created_at
          FROM request_logs
          ${where}
          ORDER BY created_at DESC, rowid DESC

@@ -129,6 +129,7 @@ export async function handleChatStreamRequest(
       profileId: profile.profileId,
       providerInstanceId: instance.instanceId,
       sessionId: session.sessionId,
+      providerConversationId: session.providerConversationId,
       status: "busy",
       durationMs: 0,
       promptPreview,
@@ -170,6 +171,7 @@ export async function handleChatStreamRequest(
     let usage: Usage | undefined;
     let errorMessage: string | undefined;
     let stderrTail: string | undefined;
+    let providerConversationId = session.providerConversationId;
 
     try {
       await sendEvent({
@@ -192,6 +194,7 @@ export async function handleChatStreamRequest(
         onPid: (pid) => jobHandle.attachPid(pid),
       })) {
         if (event.type === "conversation") {
+          providerConversationId = event.providerConversationId;
           deps.db.updateSessionConversationId(session.sessionId, event.providerConversationId);
         } else if (event.type === "delta") {
           await sendEvent({ type: "delta", text: event.text });
@@ -258,6 +261,7 @@ export async function handleChatStreamRequest(
         profileId: profile.profileId,
         providerInstanceId: instance.instanceId,
         sessionId: session.sessionId,
+        providerConversationId,
         status: finalStatus,
         exitCode: exitCode ?? null,
         durationMs,

@@ -40,6 +40,7 @@ export const RequestLogRowSchema = z.object({
   profile_id: z.string(),
   provider_instance_id: z.string(),
   session_id: z.string().nullable(),
+  provider_conversation_id: z.string().nullable(),
   status: RequestStatusSchema,
   exit_code: z.number().int().nullable(),
   duration_ms: z.number().int().nonnegative(),

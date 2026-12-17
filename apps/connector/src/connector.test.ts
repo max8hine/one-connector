@@ -185,6 +185,16 @@ describe("apps/connector integration", () => {
       sourceId: "web-app-prod",
       sourceType: "tunnel",
     });
+
+    // 4. Execution log stores both OneConnector session_id and provider_conversation_id (agy session ID).
+    const logsRes = await fx.adminApp.request("/admin/logs?limit=10");
+    expect(logsRes.status).toBe(200);
+    const logsBody = (await logsRes.json()) as {
+      logs: Array<{ session_id: string | null; provider_conversation_id: string | null }>;
+    };
+    expect(logsBody.logs).toHaveLength(1);
+    expect(logsBody.logs[0]?.session_id).toBe(meta!.sessionId);
+    expect(logsBody.logs[0]?.provider_conversation_id).toMatch(/^mock-/);
   });
 
   it("returns 429 BUSY when concurrency semaphore is full", async () => {
