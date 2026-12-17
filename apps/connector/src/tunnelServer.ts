@@ -1,4 +1,4 @@
-import { Hono } from "hono";
+import { Hono, type Context } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import { SessionIdSchema, type HealthResponse } from "@one-connector/contracts";
 import type { AuthService } from "./auth.ts";
@@ -10,6 +10,7 @@ import {
   createRequestGuardMiddleware,
   type TunnelVariables,
 } from "./security/securityMiddleware.ts";
+import { attachLiveTurnState, deleteProviderConversations } from "./sessionHelpers.ts";
 import { handleChatStreamRequest, type StreamDeps } from "./streamExecution.ts";
 
 const MAX_REQUEST_BODY_BYTES = 16 * 1024;
@@ -71,7 +72,10 @@ export function createTunnelApp(deps: TunnelServerDeps): Hono<{
     });
   });
 
-  app.get("/v1/sessions/:sessionId", (c) => {
+  const runSessionRoute = (
+    c: Context<{ Variables: TunnelVariables }>,
+    handler: (ctx: { sessionId: string; sourceId: string; actorKey: string }) => Response,
+  ): Response => {
     const requestId = c.get("requestId");
     const source = c.get("source");
     const actor = deps.securityGuard.resolveActor({
@@ -105,11 +109,11 @@ export function createTunnelApp(deps: TunnelServerDeps): Hono<{
     }
 
     try {
-      const detail = deps.db.getSessionDetail({
+      return handler({
         sessionId: parsedId.data,
         sourceId: source.sourceId,
+        actorKey: actor.actorKey,
       });
-      return c.json(detail);
     } catch (error) {
       if (error instanceof SessionNotFoundError) {
         return c.json(
@@ -134,7 +138,23 @@ export function createTunnelApp(deps: TunnelServerDeps): Hono<{
       }
       throw error;
     }
-  });
+  };
+
+  app.get("/v1/sessions/:sessionId", (c) =>
+    runSessionRoute(c, ({ sessionId, sourceId, actorKey }) => {
+      const detail = deps.db.getSessionDetail({ sessionId, sourceId, actorKey });
+      return c.json(attachLiveTurnState(detail, deps.jobManager));
+    }),
+  );
+
+  app.delete("/v1/sessions/:sessionId", (c) =>
+    runSessionRoute(c, ({ sessionId, sourceId, actorKey }) => {
+      const deleted = deps.db.deleteSession({ sessionId, sourceId, actorKey });
+      deps.jobManager.cancelBySession(sessionId);
+      void deleteProviderConversations(deps.registry, [deleted]);
+      return c.json({ ok: true, sessionId: deleted.sessionId });
+    }),
+  );
 
   return app;
 }

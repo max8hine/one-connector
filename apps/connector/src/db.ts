@@ -10,6 +10,7 @@ import type {
   SessionDetailResponse,
   SessionSummary,
   SessionTurn,
+  SessionTurnStatus,
   SourceSummary,
   SourceType,
   SummaryMetricsResponse,
@@ -18,10 +19,17 @@ import type {
 export interface SessionRecord {
   readonly sessionId: string;
   readonly sourceId: string;
+  readonly actorKey: string | null;
   readonly profileId: string;
   readonly providerInstanceId: string;
   readonly providerConversationId: string | null;
   readonly title: string | null;
+}
+
+export interface EvictedSessionRef {
+  readonly sessionId: string;
+  readonly providerInstanceId: string;
+  readonly providerConversationId: string | null;
 }
 
 export interface InsertSessionTurnInput {
@@ -29,6 +37,12 @@ export interface InsertSessionTurnInput {
   readonly sessionId: string;
   readonly requestId: string;
   readonly userPrompt: string;
+  readonly assistantResponse: string | null;
+  readonly status: SessionTurnStatus;
+}
+
+export interface UpdateSessionTurnInput {
+  readonly id: string;
   readonly assistantResponse: string | null;
   readonly status: RequestStatus;
 }
@@ -148,6 +162,7 @@ export class ConnectorDatabase {
       CREATE TABLE IF NOT EXISTS sessions (
         session_id TEXT PRIMARY KEY,
         source_id TEXT NOT NULL,
+        actor_key TEXT,
         profile_id TEXT NOT NULL,
         provider_instance_id TEXT NOT NULL,
         provider_conversation_id TEXT,
@@ -214,25 +229,62 @@ export class ConnectorDatabase {
     if (!sessionColumns.some((col) => col.name === "title")) {
       this.#db.exec("ALTER TABLE sessions ADD COLUMN title TEXT;");
     }
+    if (!sessionColumns.some((col) => col.name === "actor_key")) {
+      this.#db.exec("ALTER TABLE sessions ADD COLUMN actor_key TEXT;");
+      this.#db.exec(`
+        UPDATE sessions
+        SET actor_key = (
+          SELECT rl.actor_key
+          FROM request_logs rl
+          WHERE rl.session_id = sessions.session_id
+            AND rl.actor_key IS NOT NULL
+          ORDER BY rl.created_at DESC, rl.rowid DESC
+          LIMIT 1
+        )
+        WHERE actor_key IS NULL;
+      `);
+    }
+
+    this.#db.exec(
+      "CREATE INDEX IF NOT EXISTS idx_sessions_source_actor_updated ON sessions(source_id, actor_key, updated_at);",
+    );
+  }
+
+  #withTransaction<T>(fn: () => T): T {
+    this.#db.exec("BEGIN IMMEDIATE;");
+    try {
+      const result = fn();
+      this.#db.exec("COMMIT;");
+      return result;
+    } catch (error) {
+      try {
+        this.#db.exec("ROLLBACK;");
+      } catch {
+        // Ignore rollback error if transaction already aborted.
+      }
+      throw error;
+    }
   }
 
   resolveOrCreateSession(input: {
     readonly requestedSessionId?: string;
     readonly fallbackSessionId: string;
     readonly sourceId: string;
+    readonly actorKey?: string | null;
     readonly profileId: string;
     readonly providerInstanceId: string;
   }): SessionRecord {
     if (input.requestedSessionId) {
       const row = this.#db
         .prepare(
-          `SELECT session_id, source_id, profile_id, provider_instance_id, provider_conversation_id, title
+          `SELECT session_id, source_id, actor_key, profile_id, provider_instance_id, provider_conversation_id, title
            FROM sessions WHERE session_id = ?`,
         )
         .get(input.requestedSessionId) as
         | {
             session_id: string;
             source_id: string;
+            actor_key: string | null;
             profile_id: string;
             provider_instance_id: string;
             provider_conversation_id: string | null;
@@ -246,7 +298,8 @@ export class ConnectorDatabase {
 
       if (
         row.source_id !== input.sourceId ||
-        row.provider_instance_id !== input.providerInstanceId
+        row.provider_instance_id !== input.providerInstanceId ||
+        (input.actorKey && row.actor_key?.startsWith("user:") && row.actor_key !== input.actorKey)
       ) {
         throw new SessionScopeMismatchError(input.requestedSessionId);
       }
@@ -254,6 +307,7 @@ export class ConnectorDatabase {
       return {
         sessionId: row.session_id,
         sourceId: row.source_id,
+        actorKey: row.actor_key,
         profileId: row.profile_id,
         providerInstanceId: row.provider_instance_id,
         providerConversationId: row.provider_conversation_id,
@@ -262,21 +316,30 @@ export class ConnectorDatabase {
     }
 
     const sessionId = input.fallbackSessionId;
+    const actorKey = input.actorKey ?? null;
     this.#db
       .prepare(
-        `INSERT INTO sessions (session_id, source_id, profile_id, provider_instance_id, provider_conversation_id, title)
-         VALUES (?, ?, ?, ?, NULL, NULL)`,
+        `INSERT INTO sessions (session_id, source_id, actor_key, profile_id, provider_instance_id, provider_conversation_id, title)
+         VALUES (?, ?, ?, ?, ?, NULL, NULL)`,
       )
-      .run(sessionId, input.sourceId, input.profileId, input.providerInstanceId);
+      .run(sessionId, input.sourceId, actorKey, input.profileId, input.providerInstanceId);
 
     return {
       sessionId,
       sourceId: input.sourceId,
+      actorKey,
       profileId: input.profileId,
       providerInstanceId: input.providerInstanceId,
       providerConversationId: null,
       title: null,
     };
+  }
+
+  reconcileInterruptedTurns(): number {
+    const result = this.#db
+      .prepare(`UPDATE session_turns SET status = 'aborted' WHERE status = 'running'`)
+      .run();
+    return Number(result.changes);
   }
 
   updateSessionConversationId(sessionId: string, providerConversationId: string): void {
@@ -316,15 +379,124 @@ export class ConnectorDatabase {
       );
   }
 
+  updateSessionTurn(input: UpdateSessionTurnInput): void {
+    this.#db
+      .prepare(
+        `UPDATE session_turns
+         SET assistant_response = ?, status = ?
+         WHERE id = ?`,
+      )
+      .run(input.assistantResponse, input.status, input.id);
+  }
+
+  evictExcessUserSessions(input: {
+    readonly sourceId: string;
+    readonly actorKey: string | null;
+    readonly maxSessions: number;
+    readonly excludeSessionIds?: readonly string[];
+  }): EvictedSessionRef[] {
+    if (
+      !input.actorKey ||
+      (!input.actorKey.startsWith("user:") && !input.actorKey.startsWith("ip:"))
+    ) {
+      return [];
+    }
+
+    const cap = Math.max(1, input.maxSessions);
+    const excludeSet = new Set(input.excludeSessionIds ?? []);
+
+    const rows = this.#db
+      .prepare(
+        `SELECT session_id, provider_instance_id, provider_conversation_id
+         FROM sessions
+         WHERE source_id = ? AND actor_key = ?
+         ORDER BY updated_at DESC, rowid DESC`,
+      )
+      .all(input.sourceId, input.actorKey) as Array<{
+      session_id: string;
+      provider_instance_id: string;
+      provider_conversation_id: string | null;
+    }>;
+
+    const candidates = rows
+      .slice(cap)
+      .filter((row) => !excludeSet.has(row.session_id))
+      .map((row) => ({
+        sessionId: row.session_id,
+        providerInstanceId: row.provider_instance_id,
+        providerConversationId: row.provider_conversation_id,
+      }));
+
+    if (candidates.length === 0) {
+      return [];
+    }
+
+    this.#withTransaction(() => {
+      const delTurns = this.#db.prepare(`DELETE FROM session_turns WHERE session_id = ?`);
+      const delSession = this.#db.prepare(`DELETE FROM sessions WHERE session_id = ?`);
+      for (const item of candidates) {
+        delTurns.run(item.sessionId);
+        delSession.run(item.sessionId);
+      }
+    });
+
+    return candidates;
+  }
+
+  deleteSession(input: {
+    readonly sessionId: string;
+    readonly sourceId?: string;
+    readonly actorKey?: string | null;
+  }): EvictedSessionRef {
+    const row = this.#db
+      .prepare(
+        `SELECT session_id, source_id, actor_key, provider_instance_id, provider_conversation_id
+         FROM sessions WHERE session_id = ?`,
+      )
+      .get(input.sessionId) as
+      | {
+          session_id: string;
+          source_id: string;
+          actor_key: string | null;
+          provider_instance_id: string;
+          provider_conversation_id: string | null;
+        }
+      | undefined;
+
+    if (!row) {
+      throw new SessionNotFoundError(input.sessionId);
+    }
+
+    if (
+      (input.sourceId !== undefined && row.source_id !== input.sourceId) ||
+      (input.actorKey && row.actor_key?.startsWith("user:") && row.actor_key !== input.actorKey)
+    ) {
+      throw new SessionScopeMismatchError(input.sessionId);
+    }
+
+    this.#withTransaction(() => {
+      this.#db.prepare(`DELETE FROM session_turns WHERE session_id = ?`).run(row.session_id);
+      this.#db.prepare(`DELETE FROM sessions WHERE session_id = ?`).run(row.session_id);
+    });
+
+    return {
+      sessionId: row.session_id,
+      providerInstanceId: row.provider_instance_id,
+      providerConversationId: row.provider_conversation_id,
+    };
+  }
+
   getSessionDetail(input: {
     readonly sessionId: string;
     readonly sourceId?: string;
+    readonly actorKey?: string | null;
   }): SessionDetailResponse {
     const row = this.#db
       .prepare(
         `SELECT
            s.session_id,
            s.source_id,
+           s.actor_key,
            s.provider_instance_id,
            s.title,
            COALESCE(agg.request_count, 0) AS request_count,
@@ -349,6 +521,7 @@ export class ConnectorDatabase {
       | {
           session_id: string;
           source_id: string;
+          actor_key: string | null;
           provider_instance_id: string;
           title: string | null;
           request_count: number;
@@ -363,7 +536,10 @@ export class ConnectorDatabase {
       throw new SessionNotFoundError(input.sessionId);
     }
 
-    if (input.sourceId !== undefined && row.source_id !== input.sourceId) {
+    if (
+      (input.sourceId !== undefined && row.source_id !== input.sourceId) ||
+      (input.actorKey && row.actor_key?.startsWith("user:") && row.actor_key !== input.actorKey)
+    ) {
       throw new SessionScopeMismatchError(input.sessionId);
     }
 
@@ -378,7 +554,7 @@ export class ConnectorDatabase {
       request_id: string;
       user_prompt: string;
       assistant_response: string | null;
-      status: RequestStatus;
+      status: SessionTurnStatus;
       created_at: string;
     }>;
 
@@ -394,6 +570,7 @@ export class ConnectorDatabase {
       sessionId: row.session_id,
       provider: row.provider_instance_id,
       title: row.title,
+      inProgress: false,
       requestCount: row.request_count,
       totalInputTokens: row.total_input_tokens,
       totalOutputTokens: row.total_output_tokens,
@@ -802,23 +979,53 @@ export class ConnectorDatabase {
     return rows as unknown as SecurityEventRow[];
   }
 
-  pruneExpired(logRetentionDays: number, sessionTtlDays: number): void {
-    this.#db
-      .prepare(`DELETE FROM request_logs WHERE created_at < datetime('now', ?)`)
-      .run(`-${Math.max(1, logRetentionDays)} days`);
-    this.#db
+  pruneExpired(
+    logRetentionDays: number,
+    sessionTtlDays: number,
+    excludeSessionIds: readonly string[] = [],
+  ): EvictedSessionRef[] {
+    const logCutoff = `-${Math.max(1, logRetentionDays)} days`;
+    const sessionCutoff = `-${Math.max(1, sessionTtlDays)} days`;
+    const excludeSet = new Set(excludeSessionIds);
+
+    const expiredRows = this.#db
       .prepare(
-        `DELETE FROM session_turns WHERE session_id IN (
-           SELECT session_id FROM sessions WHERE updated_at < datetime('now', ?)
-         )`,
+        `SELECT session_id, provider_instance_id, provider_conversation_id
+         FROM sessions
+         WHERE updated_at < datetime('now', ?)`,
       )
-      .run(`-${Math.max(1, sessionTtlDays)} days`);
-    this.#db
-      .prepare(`DELETE FROM sessions WHERE updated_at < datetime('now', ?)`)
-      .run(`-${Math.max(1, sessionTtlDays)} days`);
-    this.#db
-      .prepare(`DELETE FROM security_events WHERE created_at < datetime('now', ?)`)
-      .run(`-${Math.max(1, logRetentionDays)} days`);
+      .all(sessionCutoff) as Array<{
+      session_id: string;
+      provider_instance_id: string;
+      provider_conversation_id: string | null;
+    }>;
+
+    const expiredSessions: EvictedSessionRef[] = expiredRows
+      .filter((row) => !excludeSet.has(row.session_id))
+      .map((row) => ({
+        sessionId: row.session_id,
+        providerInstanceId: row.provider_instance_id,
+        providerConversationId: row.provider_conversation_id,
+      }));
+
+    this.#withTransaction(() => {
+      this.#db
+        .prepare(`DELETE FROM request_logs WHERE created_at < datetime('now', ?)`)
+        .run(logCutoff);
+      if (expiredSessions.length > 0) {
+        const delTurns = this.#db.prepare(`DELETE FROM session_turns WHERE session_id = ?`);
+        const delSession = this.#db.prepare(`DELETE FROM sessions WHERE session_id = ?`);
+        for (const item of expiredSessions) {
+          delTurns.run(item.sessionId);
+          delSession.run(item.sessionId);
+        }
+      }
+      this.#db
+        .prepare(`DELETE FROM security_events WHERE created_at < datetime('now', ?)`)
+        .run(logCutoff);
+    });
+
+    return expiredSessions;
   }
 
   close(): void {

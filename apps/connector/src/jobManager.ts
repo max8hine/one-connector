@@ -11,11 +11,19 @@ import type {
 } from "@one-connector/contracts";
 import { terminateProcessGroup } from "@one-connector/provider-core";
 
+export interface LiveTurnState {
+  readonly requestId: string;
+  readonly turnId: string;
+  assistantResponse: string;
+}
+
 export interface JobHandle {
   readonly id: string;
   readonly signal: AbortSignal;
   markRunning(): void;
   attachPid(pid: number): void;
+  setLiveTurn(turnId: string): void;
+  appendLiveResponse(chunk: string): void;
   finish(terminalState: "completed" | "failed" | "cancelled"): void;
 }
 
@@ -26,6 +34,7 @@ interface ActiveJobRecord {
   startedAtMs: number;
   maxDurationMs: number;
   clearEscalation?: () => void;
+  liveTurn?: LiveTurnState;
 }
 
 export type AdminEventListener = (event: AdminEvent) => void;
@@ -63,6 +72,35 @@ export class JobManager {
       }
     }
     return false;
+  }
+
+  getActiveTurnForSession(sessionId: string): Readonly<LiveTurnState> | null {
+    for (const record of this.#jobs.values()) {
+      if (record.snapshot.sessionId === sessionId && record.liveTurn) {
+        return { ...record.liveTurn };
+      }
+    }
+    return null;
+  }
+
+  getActiveSessionIds(): string[] {
+    const ids: string[] = [];
+    for (const record of this.#jobs.values()) {
+      if (record.snapshot.sessionId) {
+        ids.push(record.snapshot.sessionId);
+      }
+    }
+    return ids;
+  }
+
+  cancelBySession(sessionId: string): boolean {
+    let cancelled = false;
+    for (const [id, record] of this.#jobs.entries()) {
+      if (record.snapshot.sessionId === sessionId && this.cancel(id)) {
+        cancelled = true;
+      }
+    }
+    return cancelled;
   }
 
   subscribe(listener: AdminEventListener): () => void {
@@ -157,6 +195,20 @@ export class JobManager {
         if (current.cancelRequested && !current.clearEscalation) {
           current.clearEscalation = terminateProcessGroup(pid, 3_000);
         }
+      },
+      setLiveTurn: (turnId: string) => {
+        const current = this.#jobs.get(input.id);
+        if (!current) return;
+        current.liveTurn = {
+          requestId: input.id,
+          turnId,
+          assistantResponse: "",
+        };
+      },
+      appendLiveResponse: (chunk: string) => {
+        const current = this.#jobs.get(input.id);
+        if (!current?.liveTurn || chunk.length === 0) return;
+        current.liveTurn.assistantResponse += chunk;
       },
       finish: (terminalState: Extract<LiveJobState, "completed" | "failed" | "cancelled">) => {
         const current = this.#jobs.get(input.id);

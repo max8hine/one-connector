@@ -9,6 +9,7 @@ Built with **TypeScript**, **Hono**, **Zod**, **Node `node:sqlite`**, and **Vite
 ## Table of Contents
 
 - [Supported Agents](#supported-agents)
+- [Antigravity Terms of Service Alignment](#antigravity-terms-of-service-alignment)
 - [Why OneConnector?](#why-oneconnector)
 - [Architecture](#architecture)
 - [Security Measures](#security-measures)
@@ -23,11 +24,19 @@ Built with **TypeScript**, **Hono**, **Zod**, **Node `node:sqlite`**, and **Vite
 
 ## Supported Agents
 
-| Agent                       | Provider ID   | Status             | Notes                                                         |
-| --------------------------- | ------------- | ------------------ | ------------------------------------------------------------- |
-| **Antigravity CLI (`agy`)** | `antigravity` | ✅ Supported       | NDJSON streaming, `--sandbox`, session resume                 |
-| **Claude Code (`claude`)**  | `claude-code` | 🚧 Planned         | Driver seam ready in `@one-connector/provider-core`           |
-| **Mock Driver (dev/test)**  | `mock`        | ✅ Supported (dev) | Deterministic offline streaming (`ENABLE_MOCK_PROVIDER=true`) |
+| Agent                       | Provider ID   | Status             | Notes                                                                           |
+| --------------------------- | ------------- | ------------------ | ------------------------------------------------------------------------------- |
+| **Antigravity CLI (`agy`)** | `antigravity` | ✅ Supported       | Unmodified `agy -p` NDJSON streaming, `--sandbox`, `--settings`, session resume |
+| **Claude Code (`claude`)**  | `claude-code` | 🚧 Planned         | Driver seam ready in `@one-connector/provider-core`                             |
+| **Mock Driver (dev/test)**  | `mock`        | ✅ Supported (dev) | Deterministic offline streaming (`ENABLE_MOCK_PROVIDER=true`)                   |
+
+### Antigravity Terms of Service Alignment
+
+`packages/provider-antigravity` is built to stay inside the permitted headless CLI category of the [Google Antigravity Terms of Service](https://antigravity.google/terms) (Clause 6):
+
+- **Unmodified Official CLI (`agy -p`):** `OneConnector` spawns the host's unmodified `agy` binary directly via `agy -p ... --output-format stream-json --sandbox --disable-slash-commands --settings ...` and never alters or bypasses the Antigravity runtime.
+- **No Credential Extraction or External Token Reuse:** Subprocesses receive only an allowlisted environment (`buildCleanChildEnv`) and rely on the host's `agy login` session inside `agy`. `OneConnector` never reads, caches, or forwards OAuth tokens (`~/.gemini`) to make direct backend requests outside `agy`.
+- **Operator Usage Boundaries:** Under Clause 6, calling `agy -p` from your own workflows or third-party agent tools is permitted, whereas **extracting OAuth tokens**, **repurposing an individual entitlement as a raw model proxy for external agent loops**, or **sharing, pooling, or reselling individual user entitlements across multiple external users** remains prohibited. Ensure deployed tunnel callers operate within the entitlement scope of your Antigravity plan.
 
 ## Why OneConnector?
 
@@ -313,7 +322,7 @@ export async function streamFromOneConnector(params: {
 Paste this prompt into your AI coding assistant inside any client repo to wire it up to `OneConnector` cleanly:
 
 ```text
-Integrate this app with OneConnector (`POST ${ONECONNECTOR_URL}/v1/chat/stream` and `GET ${ONECONNECTOR_URL}/v1/sessions/:sessionId`) as a streaming backend proxy:
+Integrate this app with OneConnector (`POST ${ONECONNECTOR_URL}/v1/chat/stream` and `GET ${ONECONNECTOR_URL}/v1/sessions/:sessionId`) as a streaming connector endpoint:
 
 1. Never call OneConnector directly from browser client code. Route requests through a server/Worker endpoint (e.g. `POST /api/ai` and `GET /api/ai/sessions/:sessionId`).
 2. Load credentials from environment/secrets:

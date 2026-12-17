@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vite-plus/test";
-import { AgyStreamParser, antigravityProviderDriver } from "./index.ts";
+import { AgyStreamParser, antigravityProviderDriver, buildAgyPrintArgs } from "./index.ts";
 
 describe("AgyStreamParser", () => {
   it("drops whitespace-only intermediate segments and handles partial NDJSON chunks", () => {
@@ -155,6 +155,177 @@ describe("antigravityProviderDriver (mocked agy binary)", () => {
         exitCode: 2,
       });
     } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("builds official agy -p print arguments and passes --settings on activeProbe", async () => {
+    expect(
+      buildAgyPrintArgs({
+        wrappedPrompt: "Hello",
+        timeoutMs: 12_500,
+        settingsPath: "/tmp/profiles/agy-settings.json",
+        model: "gemini-4-neon-high",
+        providerConversationId: "conv-123",
+      }),
+    ).toEqual([
+      "-p",
+      "Hello",
+      "--output-format",
+      "stream-json",
+      "--sandbox",
+      "--disable-slash-commands",
+      "--print-timeout",
+      "13s",
+      "--settings",
+      "/tmp/profiles/agy-settings.json",
+      "--model",
+      "gemini-4-neon-high",
+      "--conversation",
+      "conv-123",
+    ]);
+
+    const capturedArgsDir = fs.mkdtempSync(path.join(os.tmpdir(), "oc-probe-args-"));
+    const argsLogPath = path.join(capturedArgsDir, "argv.json");
+    const { dir, binPath } = createFakeBinary(`
+      const fs = require("node:fs");
+      if (process.env.SECRET_API_TOKEN) {
+        process.stderr.write("Leaked host secret env\\n");
+        process.exit(3);
+      }
+      fs.writeFileSync(${JSON.stringify(argsLogPath)}, JSON.stringify(process.argv.slice(2)));
+      process.stdout.write(JSON.stringify({
+        event: "result",
+        result: { status: "SUCCESS", response: "OK" }
+      }) + "\\n");
+    `);
+    const settingsPath = path.join(dir, "agy-settings.json");
+    fs.writeFileSync(settingsPath, '{"permissions":{"deny":["Bash(*)"]}}');
+
+    const prevSecret = process.env.SECRET_API_TOKEN;
+    process.env.SECRET_API_TOKEN = "should-not-leak";
+    try {
+      const instance = antigravityProviderDriver.create({
+        instanceId: "antigravity",
+        timeoutMs: 10_000,
+        config: { binaryPath: binPath, extraArgs: [] },
+      });
+
+      const snapshot = await instance.activeProbe(dir);
+      expect(snapshot.status).toBe("ready");
+
+      const recordedArgs = JSON.parse(fs.readFileSync(argsLogPath, "utf8")) as string[];
+      expect(recordedArgs).toContain("-p");
+      expect(recordedArgs).toContain("--sandbox");
+      expect(recordedArgs).toContain("--disable-slash-commands");
+      expect(recordedArgs).toContain("--settings");
+      expect(recordedArgs[recordedArgs.indexOf("--settings") + 1]).toBe(settingsPath);
+    } finally {
+      if (prevSecret === undefined) {
+        delete process.env.SECRET_API_TOKEN;
+      } else {
+        process.env.SECRET_API_TOKEN = prevSecret;
+      }
+      fs.rmSync(capturedArgsDir, { recursive: true, force: true });
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("treats a directory matching binaryPath as unavailable in passiveCheck", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "oc-dir-agy-"));
+    try {
+      const instance = antigravityProviderDriver.create({
+        instanceId: "antigravity",
+        timeoutMs: 10_000,
+        config: { binaryPath: dir, extraArgs: [] },
+      });
+      const passive = await instance.passiveCheck();
+      expect(passive.status).toBe("unavailable");
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("maps interrupted result_error during signal abort to CANCELLED", async () => {
+    const { dir, binPath } = createFakeBinary(`
+      process.on("SIGINT", () => {
+        process.stdout.write(
+          JSON.stringify({ event: "error", message: "interrupted" }) + "\\n",
+          () => process.exit(1),
+        );
+      });
+      process.stdout.write(JSON.stringify({ event: "init", conversation_id: "conv-ready-1" }) + "\\n");
+      setInterval(() => {}, 1000);
+    `);
+
+    try {
+      const instance = antigravityProviderDriver.create({
+        instanceId: "antigravity",
+        timeoutMs: 10_000,
+        config: { binaryPath: binPath, extraArgs: [] },
+      });
+
+      const controller = new AbortController();
+      const events = [];
+      for await (const ev of instance.streamTurn({
+        wrappedPrompt: "Long turn",
+        profileDir: dir,
+        timeoutMs: 10_000,
+        maxOutputChars: 10_000,
+        signal: controller.signal,
+      })) {
+        events.push(ev);
+        if (ev.type === "conversation") {
+          controller.abort();
+        }
+      }
+
+      expect(events).toEqual([
+        { type: "conversation", providerConversationId: "conv-ready-1" },
+        expect.objectContaining({
+          type: "error",
+          code: "CANCELLED",
+          message: "interrupted",
+        }),
+      ]);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("invokes agy conversations clean --yes with validated, deduplicated IDs", async () => {
+    const capturedDir = fs.mkdtempSync(path.join(os.tmpdir(), "oc-clean-args-"));
+    const argsLogPath = path.join(capturedDir, "clean-argv.json");
+    const { dir, binPath } = createFakeBinary(`
+      const fs = require("node:fs");
+      fs.writeFileSync(${JSON.stringify(argsLogPath)}, JSON.stringify(process.argv.slice(2)));
+    `);
+
+    try {
+      const instance = antigravityProviderDriver.create({
+        instanceId: "antigravity",
+        timeoutMs: 10_000,
+        config: { binaryPath: binPath, extraArgs: [] },
+      });
+
+      await instance.deleteConversations?.([
+        "6b71b18e-980f-40ff-ad47-6f193aa23f17",
+        "6b71b18e-980f-40ff-ad47-6f193aa23f17",
+        "--bad-flag",
+        "short",
+        "conv_valid_12345678",
+      ]);
+
+      const recordedArgs = JSON.parse(fs.readFileSync(argsLogPath, "utf8")) as string[];
+      expect(recordedArgs).toEqual([
+        "conversations",
+        "clean",
+        "--yes",
+        "6b71b18e-980f-40ff-ad47-6f193aa23f17",
+        "conv_valid_12345678",
+      ]);
+    } finally {
+      fs.rmSync(capturedDir, { recursive: true, force: true });
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });

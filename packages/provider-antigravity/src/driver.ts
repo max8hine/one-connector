@@ -29,28 +29,73 @@ const ANTIGRAVITY_CAPABILITIES: ProviderCapabilities = {
   compaction: false,
 };
 
+function isExecutableFile(filePath: string): boolean {
+  try {
+    fs.accessSync(filePath, fs.constants.X_OK);
+    return fs.statSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+}
+
 function resolveExecutableOnPath(command: string, pathEnv: string | undefined): string | undefined {
   if (command.includes(path.sep) || command.startsWith(".")) {
-    try {
-      fs.accessSync(command, fs.constants.X_OK);
-      return path.resolve(command);
-    } catch {
-      return undefined;
-    }
+    const resolved = path.resolve(command);
+    return isExecutableFile(resolved) ? resolved : undefined;
   }
 
   if (!pathEnv) return undefined;
   const dirs = pathEnv.split(path.delimiter).filter(Boolean);
   for (const dir of dirs) {
     const candidate = path.join(dir, command);
-    try {
-      fs.accessSync(candidate, fs.constants.X_OK);
+    if (isExecutableFile(candidate)) {
       return candidate;
-    } catch {
-      // Keep searching.
     }
   }
   return undefined;
+}
+
+export interface BuildAgyPrintArgsInput {
+  readonly wrappedPrompt: string;
+  readonly timeoutMs: number;
+  readonly settingsPath?: string;
+  readonly model?: string;
+  readonly providerConversationId?: string;
+  readonly extraArgs?: readonly string[];
+}
+
+/**
+ * Builds the official headless `agy -p` argument list.
+ * Runs the unmodified Antigravity CLI runtime with sandbox & permission locks
+ * rather than bypassing the runtime or extracting OAuth tokens.
+ */
+export function buildAgyPrintArgs(input: BuildAgyPrintArgsInput): string[] {
+  const timeoutSeconds = Math.max(1, Math.ceil(input.timeoutMs / 1_000));
+  const args: string[] = [
+    "-p",
+    input.wrappedPrompt,
+    "--output-format",
+    "stream-json",
+    "--sandbox",
+    "--disable-slash-commands",
+    "--print-timeout",
+    `${timeoutSeconds}s`,
+  ];
+
+  if (input.settingsPath) {
+    args.push("--settings", input.settingsPath);
+  }
+  if (input.model) {
+    args.push("--model", input.model);
+  }
+  if (input.providerConversationId) {
+    args.push("--conversation", input.providerConversationId);
+  }
+  if (input.extraArgs && input.extraArgs.length > 0) {
+    args.push(...input.extraArgs);
+  }
+
+  return args;
 }
 
 function appendTail(current: string, chunk: string, maxChars = STDERR_TAIL_MAX_CHARS): string {
@@ -172,30 +217,14 @@ export const antigravityProviderDriver: ProviderDriver<AntigravityDriverConfig> 
         return queue;
       }
 
-      const timeoutSeconds = Math.max(1, Math.ceil(input.timeoutMs / 1_000));
-      const args: string[] = [
-        "-p",
-        input.wrappedPrompt,
-        "--output-format",
-        "stream-json",
-        "--sandbox",
-        "--disable-slash-commands",
-        "--print-timeout",
-        `${timeoutSeconds}s`,
-      ];
-
-      if (input.settingsPath) {
-        args.push("--settings", input.settingsPath);
-      }
-      if (resolvedModel) {
-        args.push("--model", resolvedModel);
-      }
-      if (input.providerConversationId) {
-        args.push("--conversation", input.providerConversationId);
-      }
-      if (config.extraArgs.length > 0) {
-        args.push(...config.extraArgs);
-      }
+      const args = buildAgyPrintArgs({
+        wrappedPrompt: input.wrappedPrompt,
+        timeoutMs: input.timeoutMs,
+        settingsPath: input.settingsPath,
+        model: resolvedModel,
+        providerConversationId: input.providerConversationId,
+        extraArgs: config.extraArgs,
+      });
 
       const child = spawn(agyPath, args, {
         cwd: input.profileDir,
@@ -264,7 +293,7 @@ export const antigravityProviderDriver: ProviderDriver<AntigravityDriverConfig> 
             finished = true;
             queue.push({
               type: "error",
-              code: ev.code,
+              code: input.signal.aborted ? "CANCELLED" : ev.code,
               message: ev.message,
               stderrTail: stderrTail || undefined,
             });
@@ -372,11 +401,15 @@ export const antigravityProviderDriver: ProviderDriver<AntigravityDriverConfig> 
       const timeout = setTimeout(() => controller.abort(), 20_000);
       timeout.unref();
 
+      const settingsCandidate = path.join(profileDir, "agy-settings.json");
+      const settingsPath = fs.existsSync(settingsCandidate) ? settingsCandidate : undefined;
+
       try {
         let lastError: string | undefined;
         for await (const event of streamTurn({
           wrappedPrompt: "Reply with the single word OK.",
           profileDir,
+          settingsPath,
           timeoutMs: 20_000,
           maxOutputChars: 2_000,
           signal: controller.signal,
@@ -406,6 +439,76 @@ export const antigravityProviderDriver: ProviderDriver<AntigravityDriverConfig> 
       }
     };
 
+    const deleteConversations = async (conversationIds: readonly string[]): Promise<void> => {
+      const validIds = Array.from(
+        new Set(
+          conversationIds
+            .map((id) => id.trim())
+            .filter((id) => /^[a-zA-Z0-9][a-zA-Z0-9_-]{7,127}$/.test(id)),
+        ),
+      );
+      if (validIds.length === 0) return;
+
+      const childEnv = buildCleanChildEnv({ envOverrides });
+      const agyPath = resolveExecutableOnPath(configuredBinary, childEnv.PATH);
+      if (!agyPath) {
+        console.warn(
+          `[antigravity] Cannot clean conversations: binary not found (${configuredBinary})`,
+        );
+        return;
+      }
+
+      await new Promise<void>((resolve) => {
+        const child = spawn(agyPath, ["conversations", "clean", "--yes", ...validIds], {
+          env: childEnv,
+          stdio: ["ignore", "pipe", "pipe"],
+          detached: process.platform !== "win32",
+        });
+
+        let stderrTail = "";
+        let settled = false;
+        let escalation: (() => void) | undefined;
+
+        const finish = () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timeout);
+          escalation?.();
+          resolve();
+        };
+
+        const timeout = setTimeout(() => {
+          if (child.pid && !escalation) {
+            escalation = terminateProcessGroup(child.pid, 3_000);
+          }
+          console.warn(
+            `[antigravity] Timed out cleaning ${validIds.length} conversation(s): ${validIds.join(", ")}`,
+          );
+          finish();
+        }, 15_000);
+        timeout.unref();
+
+        child.stderr?.setEncoding("utf8");
+        child.stderr?.on("data", (chunk: string) => {
+          stderrTail = appendTail(stderrTail, chunk);
+        });
+
+        child.on("error", (err) => {
+          console.warn(`[antigravity] Failed to spawn agy conversations clean: ${err.message}`);
+          finish();
+        });
+
+        child.on("close", (code, signal) => {
+          if (code !== 0 || signal) {
+            console.warn(
+              `[antigravity] agy conversations clean exited with code=${code} signal=${signal}: ${stderrTail.trim()}`,
+            );
+          }
+          finish();
+        });
+      });
+    };
+
     return {
       instanceId,
       driverKind: "antigravity",
@@ -413,6 +516,7 @@ export const antigravityProviderDriver: ProviderDriver<AntigravityDriverConfig> 
       passiveCheck,
       activeProbe,
       streamTurn,
+      deleteConversations,
     };
   },
 };

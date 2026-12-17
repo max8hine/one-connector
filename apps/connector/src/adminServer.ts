@@ -12,6 +12,7 @@ import {
 import { resolveGlobalProfile } from "@one-connector/provider-core";
 import { SessionNotFoundError } from "./db.ts";
 import { SecurityGuard } from "./security/securityGuard.ts";
+import { attachLiveTurnState, deleteProviderConversations } from "./sessionHelpers.ts";
 import { handleChatStreamRequest, type StreamDeps } from "./streamExecution.ts";
 
 const MAX_REQUEST_BODY_BYTES = 16 * 1024;
@@ -152,7 +153,26 @@ export function createAdminApp(deps: AdminServerDeps): Hono {
 
     try {
       const detail = deps.db.getSessionDetail({ sessionId: parsedId.data });
-      return c.json(detail);
+      return c.json(attachLiveTurnState(detail, deps.jobManager));
+    } catch (error) {
+      if (error instanceof SessionNotFoundError) {
+        return c.json({ error: error.message }, 404);
+      }
+      throw error;
+    }
+  });
+
+  app.delete("/admin/sessions/:sessionId", (c) => {
+    const parsedId = SessionIdSchema.safeParse(c.req.param("sessionId"));
+    if (!parsedId.success) {
+      return c.json({ error: "Invalid sessionId: must be a valid UUID" }, 400);
+    }
+
+    try {
+      const deleted = deps.db.deleteSession({ sessionId: parsedId.data });
+      deps.jobManager.cancelBySession(parsedId.data);
+      void deleteProviderConversations(deps.registry, [deleted]);
+      return c.json({ ok: true, sessionId: deleted.sessionId });
     } catch (error) {
       if (error instanceof SessionNotFoundError) {
         return c.json({ error: error.message }, 404);

@@ -13,6 +13,7 @@ import { createTunnelApp } from "./tunnelServer.ts";
 
 function setupFixture(options?: {
   maxConcurrentJobs?: number;
+  maxSessionsPerUser?: number;
   chunkDelayMs?: number;
   dbPath?: string;
   security?: Partial<SecurityConfig>;
@@ -34,6 +35,7 @@ function setupFixture(options?: {
     webDistDir: path.join(tmpDir, "web-dist"),
     logRetentionDays: 30,
     sessionTtlDays: 7,
+    maxSessionsPerUser: options?.maxSessionsPerUser ?? 5,
     localApiKey: "test-local-key",
     sourceMap: { "svc-client-1.access": "web-app-prod" },
     enableMockProvider: true,
@@ -48,6 +50,16 @@ function setupFixture(options?: {
     timeoutMs: 10_000,
     config: { chunkDelayMs: options?.chunkDelayMs ?? 0 },
   });
+
+  const deletedConversations: string[][] = [];
+  const mockInstance = registry.getInstance("mock");
+  if (mockInstance) {
+    (
+      mockInstance as { deleteConversations?: (ids: readonly string[]) => Promise<void> }
+    ).deleteConversations = async (ids: readonly string[]) => {
+      deletedConversations.push([...ids]);
+    };
+  }
 
   const jobManager = new JobManager({ maxConcurrentJobs: config.maxConcurrentJobs });
   const securityGuard = new SecurityGuard({
@@ -83,6 +95,7 @@ function setupFixture(options?: {
     tmpDir,
     db,
     registry,
+    deletedConversations,
     jobManager,
     securityGuard,
     tunnelApp,
@@ -657,8 +670,297 @@ describe("apps/connector integration", () => {
     const validCfg = loadConfig({
       AGY_DEFAULT_MODEL: "gemini-4-hydrogen-low",
       AGY_ALLOWED_MODELS: "gemini-4-hydrogen-low",
+      MAX_SESSIONS_PER_USER: "8",
     });
     expect(validCfg.agyDefaultModel).toBe("gemini-4-hydrogen-low");
     expect(validCfg.agyAllowedModels).toEqual(["gemini-4-hydrogen-low"]);
+    expect(validCfg.maxSessionsPerUser).toBe(8);
+    expect(loadConfig({}).maxSessionsPerUser).toBe(5);
+  });
+
+  it("finishes detached turns after client disconnect and serves live + completed answers via GET /v1/sessions/:sessionId", async () => {
+    const fx = setupFixture({ chunkDelayMs: 30 });
+    cleanups.push(fx.cleanup);
+
+    const controller = new AbortController();
+    const res = await fx.tunnelApp.request("/v1/chat/stream", {
+      method: "POST",
+      signal: controller.signal,
+      headers: {
+        "Content-Type": "application/json",
+        "Cf-Access-Jwt-Assertion": "valid-jwt",
+        "X-End-User-Id": "mobile-user-1",
+      },
+      body: JSON.stringify({
+        provider: "mock",
+        userPrompt: "Answer even if I disconnect",
+        generateTitle: true,
+      }),
+    });
+    expect(res.status).toBe(200);
+
+    // Read the first SSE meta + partial delta chunk, then abort client connection.
+    const reader = res.body!.getReader();
+    const decoder = new TextDecoder();
+    let initialText = "";
+    let sessionId: string | undefined;
+
+    for (let i = 0; i < 6; i++) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      initialText += decoder.decode(value, { stream: true });
+      const metaLine = initialText
+        .split("\n")
+        .find((l) => l.startsWith("data:") && l.includes('"type":"meta"'));
+      if (metaLine) {
+        sessionId = (JSON.parse(metaLine.slice(5).trim()) as { sessionId: string }).sessionId;
+      }
+      if (sessionId && initialText.includes('"type":"delta"')) {
+        break;
+      }
+    }
+
+    expect(sessionId).toBeTruthy();
+    controller.abort();
+    await reader.cancel().catch(() => {});
+
+    // While turn is still running in the background, GET /v1/sessions/:id reports inProgress=true.
+    const liveRes = await fx.tunnelApp.request(`/v1/sessions/${sessionId}`, {
+      headers: {
+        "Cf-Access-Jwt-Assertion": "valid-jwt",
+        "X-End-User-Id": "mobile-user-1",
+      },
+    });
+    expect(liveRes.status).toBe(200);
+    const liveDetail = (await liveRes.json()) as {
+      inProgress: boolean;
+      turns: Array<{ status: string; assistantResponse: string | null }>;
+    };
+    expect(liveDetail.inProgress).toBe(true);
+    expect(liveDetail.turns[0]?.status).toBe("running");
+
+    // Wait for detached background turn to complete.
+    for (let i = 0; i < 30; i++) {
+      if (!fx.jobManager.hasActiveJobForSession(sessionId!)) break;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    expect(fx.jobManager.hasActiveJobForSession(sessionId!)).toBe(false);
+
+    // Reconnect GET returns full answer, generated title, and status=success.
+    const finalRes = await fx.tunnelApp.request(`/v1/sessions/${sessionId}`, {
+      headers: {
+        "Cf-Access-Jwt-Assertion": "valid-jwt",
+        "X-End-User-Id": "mobile-user-1",
+      },
+    });
+    expect(finalRes.status).toBe(200);
+    const finalDetail = (await finalRes.json()) as {
+      inProgress: boolean;
+      title: string | null;
+      turns: Array<{ status: string; assistantResponse: string | null }>;
+    };
+    expect(finalDetail.inProgress).toBe(false);
+    expect(finalDetail.title).toBe("Mock Context Title");
+    expect(finalDetail.turns[0]?.status).toBe("success");
+    expect(finalDetail.turns[0]?.assistantResponse).toBe("Hello from OneConnector mock provider.");
+
+    const logsRes = await fx.adminApp.request(
+      `/admin/logs?sessionId=${encodeURIComponent(sessionId!)}`,
+    );
+    const logsBody = (await logsRes.json()) as { logs: Array<{ status: string }> };
+    expect(logsBody.logs[0]?.status).toBe("success");
+  });
+
+  it("reconciles leftover running turns on startup and supports admin job cancellation without tripping provider error guard", async () => {
+    const fx = setupFixture({
+      chunkDelayMs: 60,
+      security: { providerErrorTripThreshold: 1 },
+    });
+    cleanups.push(fx.cleanup);
+
+    // 1. Startup reconciliation flips orphaned 'running' turns to 'aborted'.
+    const orphanSession = fx.db.resolveOrCreateSession({
+      fallbackSessionId: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+      sourceId: "web-app-prod",
+      actorKey: "user:web-app-prod:u1",
+      profileId: "global",
+      providerInstanceId: "mock",
+    });
+    fx.db.insertSessionTurn({
+      id: "orphan-turn-1",
+      sessionId: orphanSession.sessionId,
+      requestId: "req-orphan-1",
+      userPrompt: "Before crash",
+      assistantResponse: null,
+      status: "running",
+    });
+    expect(fx.db.reconcileInterruptedTurns()).toBe(1);
+    expect(fx.db.getSessionDetail({ sessionId: orphanSession.sessionId }).turns[0]?.status).toBe(
+      "aborted",
+    );
+
+    // 2. Admin job cancel aborts the turn cleanly without tripping cutoff.
+    const slowReq = fx.tunnelApp.request("/v1/chat/stream", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Cf-Access-Jwt-Assertion": "valid-jwt",
+        "X-Request-Id": "req-cancel-me",
+      },
+      body: JSON.stringify({ provider: "mock", userPrompt: "Cancel me from admin" }),
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    const cancelRes = await fx.adminApp.request("/admin/jobs/req-cancel-me/cancel", {
+      method: "POST",
+    });
+    expect(cancelRes.status).toBe(200);
+    await (await slowReq).text();
+
+    expect(fx.securityGuard.isCutoffActive()).toBe(false);
+    const logsRes = await fx.adminApp.request("/admin/logs?limit=1");
+    const logsBody = (await logsRes.json()) as { logs: Array<{ status: string }> };
+    expect(logsBody.logs[0]?.status).toBe("aborted");
+  });
+
+  it("caps sessions at maxSessionsPerUser per user, protects active sessions, cleans provider cache, and supports DELETE /v1/sessions/:sessionId", async () => {
+    const fx = setupFixture({ maxSessionsPerUser: 5, maxConcurrentJobs: 4, chunkDelayMs: 0 });
+    cleanups.push(fx.cleanup);
+
+    const createSession = async (userId: string | undefined, prompt: string) => {
+      const headers: Record<string, string> = {
+        "Content-Type": "application/json",
+        "Cf-Access-Jwt-Assertion": "valid-jwt",
+      };
+      if (userId) headers["X-End-User-Id"] = userId;
+      const res = await fx.tunnelApp.request("/v1/chat/stream", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ provider: "mock", userPrompt: prompt }),
+      });
+      expect(res.status).toBe(200);
+      const events = (await res.text())
+        .split("\n")
+        .filter((l) => l.startsWith("data:"))
+        .map((l) => JSON.parse(l.slice(5).trim()) as { type: string; sessionId?: string });
+      return events.find((e) => e.type === "meta")!.sessionId!;
+    };
+
+    // Create 6 sessions for user-A and 2 for user-B.
+    const userASessions: string[] = [];
+    for (let i = 0; i < 6; i++) {
+      userASessions.push(await createSession("user-A", `User A prompt ${i}`));
+    }
+    const userBSessions = [
+      await createSession("user-B", "User B prompt 1"),
+      await createSession("user-B", "User B prompt 2"),
+    ];
+
+    // Wait a tick for async fire-and-forget cleanup.
+    await new Promise((r) => setTimeout(r, 10));
+
+    // Oldest user-A session was evicted from SQLite and provider cache was notified.
+    const missingFirst = await fx.tunnelApp.request(`/v1/sessions/${userASessions[0]}`, {
+      headers: { "Cf-Access-Jwt-Assertion": "valid-jwt", "X-End-User-Id": "user-A" },
+    });
+    expect(missingFirst.status).toBe(404);
+    expect(fx.deletedConversations.length).toBeGreaterThanOrEqual(1);
+    expect(fx.deletedConversations[0]?.[0]).toMatch(/^mock-/);
+
+    // Remaining 5 sessions for user-A and 2 for user-B still exist.
+    for (const sid of userASessions.slice(1)) {
+      const r = await fx.tunnelApp.request(`/v1/sessions/${sid}`, {
+        headers: { "Cf-Access-Jwt-Assertion": "valid-jwt", "X-End-User-Id": "user-A" },
+      });
+      expect(r.status).toBe(200);
+    }
+    for (const sid of userBSessions) {
+      const r = await fx.tunnelApp.request(`/v1/sessions/${sid}`, {
+        headers: { "Cf-Access-Jwt-Assertion": "valid-jwt", "X-End-User-Id": "user-B" },
+      });
+      expect(r.status).toBe(200);
+    }
+
+    // Shared source:* traffic (no X-End-User-Id / X-End-User-Ip) is NOT capped at 5.
+    const sharedSessions: string[] = [];
+    for (let i = 0; i < 6; i++) {
+      sharedSessions.push(await createSession(undefined, `Shared prompt ${i}`));
+    }
+    const sharedFirst = await fx.tunnelApp.request(`/v1/sessions/${sharedSessions[0]}`, {
+      headers: { "Cf-Access-Jwt-Assertion": "valid-jwt" },
+    });
+    expect(sharedFirst.status).toBe(200);
+
+    // Cross-user DELETE returns 403; owner DELETE deletes SQLite + provider cache.
+    const targetSession = userASessions[5]!;
+    const crossDelete = await fx.tunnelApp.request(`/v1/sessions/${targetSession}`, {
+      method: "DELETE",
+      headers: { "Cf-Access-Jwt-Assertion": "valid-jwt", "X-End-User-Id": "user-B" },
+    });
+    expect(crossDelete.status).toBe(403);
+
+    const prevCleanCount = fx.deletedConversations.length;
+    const ownerDelete = await fx.tunnelApp.request(`/v1/sessions/${targetSession}`, {
+      method: "DELETE",
+      headers: { "Cf-Access-Jwt-Assertion": "valid-jwt", "X-End-User-Id": "user-A" },
+    });
+    expect(ownerDelete.status).toBe(200);
+    await new Promise((r) => setTimeout(r, 10));
+    expect(fx.deletedConversations.length).toBe(prevCleanCount + 1);
+
+    const afterDeleteGet = await fx.tunnelApp.request(`/v1/sessions/${targetSession}`, {
+      headers: { "Cf-Access-Jwt-Assertion": "valid-jwt", "X-End-User-Id": "user-A" },
+    });
+    expect(afterDeleteGet.status).toBe(404);
+  });
+
+  it("never evicts an active session when creating newer sessions for the same user", async () => {
+    const fx = setupFixture({ maxSessionsPerUser: 2, maxConcurrentJobs: 3, chunkDelayMs: 60 });
+    cleanups.push(fx.cleanup);
+
+    // Start session 1 and leave it running (~300ms).
+    const s1Promise = fx.tunnelApp.request("/v1/chat/stream", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Cf-Access-Jwt-Assertion": "valid-jwt",
+        "X-End-User-Id": "busy-user",
+      },
+      body: JSON.stringify({ provider: "mock", userPrompt: "Active session 1" }),
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    const activeIds = fx.jobManager.getActiveSessionIds();
+    expect(activeIds).toHaveLength(1);
+    const activeSessionId = activeIds[0]!;
+
+    // Create 2 more sessions concurrently while session 1 is still active (total 3 > cap 2).
+    const [s2Res, s3Res] = await Promise.all([
+      fx.tunnelApp.request("/v1/chat/stream", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Cf-Access-Jwt-Assertion": "valid-jwt",
+          "X-End-User-Id": "busy-user",
+        },
+        body: JSON.stringify({ provider: "mock", userPrompt: "New session 2" }),
+      }),
+      fx.tunnelApp.request("/v1/chat/stream", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Cf-Access-Jwt-Assertion": "valid-jwt",
+          "X-End-User-Id": "busy-user",
+        },
+        body: JSON.stringify({ provider: "mock", userPrompt: "New session 3" }),
+      }),
+    ]);
+    expect(s2Res.status).toBe(200);
+    expect(s3Res.status).toBe(200);
+    const s1Res = await s1Promise;
+    await Promise.all([s2Res.text(), s3Res.text(), s1Res.text()]);
+
+    const s1Get = await fx.tunnelApp.request(`/v1/sessions/${activeSessionId}`, {
+      headers: { "Cf-Access-Jwt-Assertion": "valid-jwt", "X-End-User-Id": "busy-user" },
+    });
+    expect(s1Get.status).toBe(200);
   });
 });

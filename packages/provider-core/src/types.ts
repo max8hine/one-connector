@@ -43,6 +43,7 @@ export interface ProviderInstance {
   passiveCheck(): Promise<ProviderStatusSnapshot>;
   activeProbe(profileDir: string): Promise<ProviderStatusSnapshot>;
   streamTurn(input: ProviderTurnInput): AsyncIterable<ProviderTurnEvent>;
+  deleteConversations?(conversationIds: readonly string[]): Promise<void>;
 }
 
 export interface ProviderDriverCreateInput<TConfig> {

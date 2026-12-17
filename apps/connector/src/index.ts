@@ -9,14 +9,21 @@ import { loadConfig } from "./config.ts";
 import { ConnectorDatabase } from "./db.ts";
 import { JobManager } from "./jobManager.ts";
 import { SecurityGuard } from "./security/securityGuard.ts";
+import { deleteProviderConversations } from "./sessionHelpers.ts";
 import { createTunnelApp } from "./tunnelServer.ts";
+
+const PRUNE_INTERVAL_MS = 3_600_000;
 
 async function main() {
   const config = loadConfig();
   const startedAtMs = Date.now();
 
   const db = new ConnectorDatabase(config.dbPath);
-  db.pruneExpired(config.logRetentionDays, config.sessionTtlDays);
+  const reconciledTurns = db.reconcileInterruptedTurns();
+  if (reconciledTurns > 0) {
+    console.log(`[one-connector] Reconciled ${reconciledTurns} interrupted turn(s) on startup`);
+  }
+  const initialExpired = db.pruneExpired(config.logRetentionDays, config.sessionTtlDays);
 
   const registry = new ProviderRegistry();
   registry.registerDriver(antigravityProviderDriver);
@@ -44,9 +51,25 @@ async function main() {
 
   await registry.refreshPassiveSnapshots();
 
+  if (initialExpired.length > 0) {
+    void deleteProviderConversations(registry, initialExpired);
+  }
+
   const jobManager = new JobManager({
     maxConcurrentJobs: config.maxConcurrentJobs,
   });
+
+  const pruneTimer = setInterval(() => {
+    const expired = db.pruneExpired(
+      config.logRetentionDays,
+      config.sessionTtlDays,
+      jobManager.getActiveSessionIds(),
+    );
+    if (expired.length > 0) {
+      void deleteProviderConversations(registry, expired);
+    }
+  }, PRUNE_INTERVAL_MS);
+  pruneTimer.unref();
 
   const securityGuard = new SecurityGuard({
     db,
@@ -119,6 +142,7 @@ async function main() {
 
   const shutdown = (signal: string) => {
     console.log(`[one-connector] Received ${signal}, shutting down...`);
+    clearInterval(pruneTimer);
     jobManager.shutdown();
     tunnelServer.close();
     adminServer.close();

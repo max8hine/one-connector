@@ -101,6 +101,7 @@ describe("SessionDetailResponseSchema", () => {
       sessionId: "11111111-2222-4333-8444-555555555555",
       provider: "antigravity",
       title: "Cloudflare Tunnel · Zero Trust",
+      inProgress: false,
       requestCount: 1,
       totalInputTokens: 120,
       totalOutputTokens: 45,

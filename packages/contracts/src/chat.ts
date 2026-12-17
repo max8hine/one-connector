@@ -1,5 +1,4 @@
 import { z } from "zod";
-import { RequestStatusSchema } from "./admin.ts";
 import {
   MAX_SYSTEM_CONTEXT_CHARS,
   MAX_USER_PROMPT_CHARS,
@@ -88,11 +87,22 @@ export const StreamEventSchema = z.discriminatedUnion("type", [
 
 export type StreamEvent = z.infer<typeof StreamEventSchema>;
 
+export const SessionTurnStatusSchema = z.enum([
+  "running",
+  "success",
+  "error",
+  "busy",
+  "aborted",
+  "blocked",
+]);
+
+export type SessionTurnStatus = z.infer<typeof SessionTurnStatusSchema>;
+
 export const SessionTurnSchema = z.object({
   requestId: z.string().min(1),
   userPrompt: z.string(),
   assistantResponse: z.string().nullable(),
-  status: RequestStatusSchema,
+  status: SessionTurnStatusSchema,
   createdAt: z.string(),
 });
 
@@ -102,6 +112,7 @@ export const SessionDetailResponseSchema = z.object({
   sessionId: SessionIdSchema,
   provider: ProviderInstanceIdSchema,
   title: z.string().nullable(),
+  inProgress: z.boolean(),
   requestCount: z.number().int().nonnegative(),
   totalInputTokens: z.number().int().nonnegative(),
   totalOutputTokens: z.number().int().nonnegative(),

@@ -20,6 +20,7 @@ import type { ConnectorConfig } from "./config.ts";
 import { type ConnectorDatabase, SessionNotFoundError, SessionScopeMismatchError } from "./db.ts";
 import type { JobManager } from "./jobManager.ts";
 import type { SecurityGuard } from "./security/securityGuard.ts";
+import { deleteProviderConversations } from "./sessionHelpers.ts";
 
 const SSE_KEEPALIVE_INTERVAL_MS = 15_000;
 const PROMPT_PREVIEW_MAX_CHARS = 160;
@@ -30,6 +31,112 @@ export interface StreamDeps {
   readonly registry: ProviderRegistry;
   readonly jobManager: JobManager;
   readonly securityGuard?: SecurityGuard;
+}
+
+interface SseStreamWriter {
+  writeSSE(message: { data: string }): Promise<void>;
+  write(data: string): Promise<unknown>;
+}
+
+/**
+ * Buffers early events before `streamSSE` opens and detaches cleanly if the client
+ * socket aborts, allowing the underlying provider turn to finish in the background.
+ */
+class DetachedSseRelay {
+  readonly #pending: StreamEvent[] = [];
+  #stream: SseStreamWriter | null = null;
+  #disconnected = false;
+  #closed = false;
+  #writeChain: Promise<void> = Promise.resolve();
+  #resolveDone: (() => void) | null = null;
+
+  constructor(initialAborted: boolean) {
+    this.#disconnected = initialAborted;
+  }
+
+  push(event: StreamEvent): void {
+    if (this.#disconnected || this.#closed) return;
+
+    if (!this.#stream) {
+      this.#pending.push(event);
+      return;
+    }
+
+    const target = this.#stream;
+    this.#writeChain = this.#writeChain.then(async () => {
+      if (this.#disconnected) return;
+      try {
+        await target.writeSSE({ data: JSON.stringify(event) });
+      } catch {
+        this.#detach();
+      }
+    });
+  }
+
+  close(): void {
+    if (this.#closed) return;
+    this.#closed = true;
+    void this.#writeChain.finally(() => {
+      this.#resolveDone?.();
+      this.#resolveDone = null;
+    });
+  }
+
+  async pump(stream: SseStreamWriter, requestSignal: AbortSignal): Promise<void> {
+    if (this.#disconnected || requestSignal.aborted) {
+      this.#detach();
+      return;
+    }
+
+    this.#stream = stream;
+
+    while (this.#pending.length > 0 && !this.#disconnected) {
+      const next = this.#pending.shift()!;
+      this.push(next);
+    }
+
+    await this.#writeChain;
+
+    if (this.#closed || this.#disconnected) {
+      return;
+    }
+
+    const keepalive = setInterval(() => {
+      if (this.#disconnected || this.#closed) return;
+      void stream.write(": keepalive\n\n").catch(() => {
+        this.#detach();
+      });
+    }, SSE_KEEPALIVE_INTERVAL_MS);
+    keepalive.unref();
+
+    const onAbort = () => {
+      this.#detach();
+    };
+    requestSignal.addEventListener("abort", onAbort, { once: true });
+
+    try {
+      await new Promise<void>((resolve) => {
+        if (this.#closed || this.#disconnected) {
+          resolve();
+          return;
+        }
+        this.#resolveDone = resolve;
+      });
+    } finally {
+      clearInterval(keepalive);
+      requestSignal.removeEventListener("abort", onAbort);
+      this.#stream = null;
+    }
+  }
+
+  #detach(): void {
+    if (this.#disconnected) return;
+    this.#disconnected = true;
+    this.#stream = null;
+    this.#pending.length = 0;
+    this.#resolveDone?.();
+    this.#resolveDone = null;
+  }
 }
 
 export async function handleChatStreamRequest(
@@ -115,6 +222,7 @@ export async function handleChatStreamRequest(
       requestedSessionId: req.sessionId,
       fallbackSessionId: crypto.randomUUID(),
       sourceId: source.sourceId,
+      actorKey,
       profileId: profile.profileId,
       providerInstanceId: instance.instanceId,
     });
@@ -171,6 +279,18 @@ export async function handleChatStreamRequest(
       return c.json({ error: error.message }, 403);
     }
     throw error;
+  }
+
+  if (!req.sessionId) {
+    const evicted = deps.db.evictExcessUserSessions({
+      sourceId: source.sourceId,
+      actorKey,
+      maxSessions: deps.config.maxSessionsPerUser,
+      excludeSessionIds: [...deps.jobManager.getActiveSessionIds(), session.sessionId],
+    });
+    if (evicted.length > 0) {
+      void deleteProviderConversations(deps.registry, evicted);
+    }
   }
 
   if (deps.jobManager.hasActiveJobForSession(session.sessionId)) {
@@ -240,25 +360,24 @@ export async function handleChatStreamRequest(
     );
   }
 
+  const turnId = crypto.randomUUID();
+  deps.db.insertSessionTurn({
+    id: turnId,
+    sessionId: session.sessionId,
+    requestId,
+    userPrompt: req.userPrompt,
+    assistantResponse: null,
+    status: "running",
+  });
+  jobHandle.setLiveTurn(turnId);
+
   const wrappedPrompt = wrapUntrustedPrompt(req.userPrompt, {
     generateTitle: req.generateTitle,
   });
   const requestSignal = c.req.raw.signal;
-  const onClientAbort = () => {
-    deps.jobManager.cancel(jobHandle.id);
-  };
-  requestSignal.addEventListener("abort", onClientAbort, { once: true });
+  const relay = new DetachedSseRelay(requestSignal.aborted);
 
-  return streamSSE(c, async (stream) => {
-    const sendEvent = async (event: StreamEvent) => {
-      await stream.writeSSE({ data: JSON.stringify(event) });
-    };
-
-    const keepalive = setInterval(() => {
-      void stream.write(": keepalive\n\n").catch(() => {});
-    }, SSE_KEEPALIVE_INTERVAL_MS);
-    keepalive.unref();
-
+  const runDetachedTurn = async () => {
     const startedAt = performance.now();
     const titleFilter = req.generateTitle ? new TitleStreamFilter() : undefined;
     let providerDurationMs: number | undefined;
@@ -273,7 +392,7 @@ export async function handleChatStreamRequest(
     let latestTitle: string | undefined = session.title ?? undefined;
 
     try {
-      await sendEvent({
+      relay.push({
         type: "meta",
         requestId,
         sessionId: session.sessionId,
@@ -300,14 +419,16 @@ export async function handleChatStreamRequest(
           const visibleText = titleFilter ? titleFilter.push(event.text) : event.text;
           if (visibleText.length > 0) {
             assistantResponse += visibleText;
-            await sendEvent({ type: "delta", text: visibleText });
+            jobHandle.appendLiveResponse(visibleText);
+            relay.push({ type: "delta", text: visibleText });
           }
         } else if (event.type === "done") {
           if (titleFilter) {
             const flushed = titleFilter.flush();
             if (flushed.trailingText.length > 0) {
               assistantResponse += flushed.trailingText;
-              await sendEvent({ type: "delta", text: flushed.trailingText });
+              jobHandle.appendLiveResponse(flushed.trailingText);
+              relay.push({ type: "delta", text: flushed.trailingText });
             }
             if (flushed.title) {
               latestTitle = flushed.title;
@@ -320,7 +441,7 @@ export async function handleChatStreamRequest(
           stderrTail = event.stderrTail;
           finalStatus = "success";
           terminalJobState = "completed";
-          await sendEvent({
+          relay.push({
             type: "done",
             sessionId: session.sessionId,
             ...(latestTitle ? { title: latestTitle } : {}),
@@ -331,49 +452,39 @@ export async function handleChatStreamRequest(
           exitCode = event.exitCode;
           errorMessage = event.message;
           stderrTail = event.stderrTail;
-          if (event.code === "CANCELLED") {
+          if (event.code === "CANCELLED" || jobHandle.signal.aborted) {
             finalStatus = "aborted";
             terminalJobState = "cancelled";
           } else {
             finalStatus = "error";
             terminalJobState = "failed";
           }
-          if (!requestSignal.aborted) {
-            await sendEvent({
-              type: "error",
-              code: event.code,
-              message: event.message,
-            });
-          }
+          relay.push({
+            type: "error",
+            code: event.code,
+            message: event.message,
+          });
         }
       }
     } catch (error: unknown) {
       providerDurationMs ??= performance.now() - startedAt;
-      finalStatus = requestSignal.aborted ? "aborted" : "error";
-      terminalJobState = requestSignal.aborted ? "cancelled" : "failed";
+      finalStatus = jobHandle.signal.aborted ? "aborted" : "error";
+      terminalJobState = jobHandle.signal.aborted ? "cancelled" : "failed";
       errorMessage = error instanceof Error ? error.message : String(error);
-      if (!requestSignal.aborted) {
-        await sendEvent({
-          type: "error",
-          code: "PROVIDER_ERROR",
-          message: errorMessage,
-        }).catch(() => {});
-      }
+      relay.push({
+        type: "error",
+        code: jobHandle.signal.aborted ? "CANCELLED" : "PROVIDER_ERROR",
+        message: errorMessage,
+      });
     } finally {
-      clearInterval(keepalive);
-      requestSignal.removeEventListener("abort", onClientAbort);
       const durationMs = Math.max(
         0,
         Math.round(providerDurationMs ?? performance.now() - startedAt),
       );
 
-      jobHandle.finish(terminalJobState);
-
-      deps.db.insertSessionTurn({
-        id: crypto.randomUUID(),
-        sessionId: session.sessionId,
-        requestId,
-        userPrompt: req.userPrompt,
+      // Commit final turn & log BEFORE releasing the JobManager slot so polling never sees a gap.
+      deps.db.updateSessionTurn({
+        id: turnId,
         assistantResponse: assistantResponse.length > 0 ? assistantResponse : null,
         status: finalStatus,
       });
@@ -399,6 +510,9 @@ export async function handleChatStreamRequest(
       });
       deps.jobManager.publishLogCreated(logRow);
 
+      jobHandle.finish(terminalJobState);
+      relay.close();
+
       if (source.sourceType === "tunnel") {
         if (finalStatus === "success") {
           deps.securityGuard?.recordSuccess();
@@ -420,5 +534,11 @@ export async function handleChatStreamRequest(
         }
       }
     }
+  };
+
+  void runDetachedTurn().catch((err: unknown) => {
+    console.error("[one-connector] Unexpected detached turn failure:", err);
   });
+
+  return streamSSE(c, (stream) => relay.pump(stream, requestSignal));
 }

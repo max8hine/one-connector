@@ -28,6 +28,7 @@ export interface ConnectorConfig {
   readonly webDistDir: string;
   readonly logRetentionDays: number;
   readonly sessionTtlDays: number;
+  readonly maxSessionsPerUser: number;
   readonly localApiKey: string;
   readonly tunnelApiKey?: string;
   readonly cfAccessTeamDomain?: string;
@@ -97,6 +98,7 @@ export function loadConfig(
     webDistDir: path.resolve(repoRoot, "./apps/web/dist"),
     logRetentionDays: parseIntEnv(env.LOG_RETENTION_DAYS, 30),
     sessionTtlDays: parseIntEnv(env.SESSION_TTL_DAYS, 7),
+    maxSessionsPerUser: parseIntEnv(env.MAX_SESSIONS_PER_USER, 5),
     localApiKey,
     tunnelApiKey: env.TUNNEL_API_KEY || undefined,
     cfAccessTeamDomain: env.CF_ACCESS_TEAM_DOMAIN || undefined,
