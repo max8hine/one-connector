@@ -126,19 +126,19 @@ Because `OneConnector` bridges internet-facing apps to local AI CLIs on your hos
 | ------------------------------- | ---------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | **Network Isolation**           | Dual-port loopback binding (`127.0.0.1` only)                                            | Port `4310` (Tunnel API) is the only port exposed via Cloudflare Tunnel; port `4311` (Admin Dashboard & Playground) is unreachable from the internet.                                                                                                                    |
 | **Zero-Trust Auth**             | Fail-closed Cloudflare Access JWT (`jose` JWKS) + constant-time Bearer                   | When `Cf-Access-Jwt-Assertion` is present, signature, issuer, audience (`CF_ACCESS_AUD`), and `common_name` (`SOURCE_MAP`) must verify—never falling back to `LOCAL_API_KEY`. Stored tokens/client IDs are SHA-256 hashed.                                               |
-| **Subprocess Isolation**        | Allowlisted child `env` + locked CLI settings                                            | Spawns CLIs with only `PATH`, `HOME`, and explicit overrides—never leaking `process.env` secrets. Uses `--sandbox`, `--disable-slash-commands`, and `agy-settings.json` denying `Bash`, `Shell`, `Write`, and `Edit`.                                                    |
+| **Subprocess Isolation**        | Allowlisted child `env` + optional `AGY_HOME` + locked CLI settings                      | Spawns CLIs with only `PATH`, `HOME` (or isolated `AGY_HOME=./data/agy-home` so personal skills/MCPs never load), and explicit overrides—never leaking `process.env` secrets. Uses `--sandbox`, `--disable-slash-commands`, and `agy-settings.json` with `deny: ["*"]`.  |
 | **Profile & Session Scoping**   | Strict slug validation + `(source_id, profile_id, provider)` lock                        | Rejects path traversal in `profileId`; rejects cross-source or cross-profile `sessionId` resume attempts with `403` and logs hijack attempts.                                                                                                                            |
 | **Prompt & Payload Guard**      | `16 KB` body limit + `4,000`-char prompt cap + pattern inspection + `<user_input>` fence | Rejects injection/exfiltration patterns (`<\/user_input>`, instruction overrides, `.env`/`~/.ssh` probing, shell RCE payloads) with `400 UNSAFE_PROMPT`, escapes literal tags, and caps output chars per turn (`MAX_OUTPUT_CHARS`).                                      |
 | **Rate Limiting & Concurrency** | Per-actor sliding window + concurrency semaphore                                         | Limits each `X-End-User-Id` or HMAC-hashed `X-End-User-Ip` (`USER_RATE_LIMIT_MAX=20`/hr, raw IPs never stored) and caps concurrent CLI runs (`MAX_CONCURRENT_JOBS=2` → `429 BUSY`).                                                                                      |
 | **Latched Self-Cutoff**         | Automatic circuit breaker persisted in SQLite                                            | Trips on unsafe prompts, repeated auth failures, session hijack attempts, rate-limit floods, global velocity spikes, or consecutive provider errors—cancelling active tunnel jobs and blocking tunnel traffic (`503 CUTOFF`) until manually resumed on `127.0.0.1:4311`. |
-| **Model Pinning**               | `AGY_DEFAULT_MODEL` + `AGY_ALLOWED_MODELS`                                               | External callers cannot override the model in `/v1/chat/stream`; model allowlists are validated at startup.                                                                                                                                                              |
+| **Model Pinning**               | `AGY_DEFAULT_MODEL` + `AGY_ALLOWED_MODELS` + `AGY_EFFORT`                                | External callers cannot override the model or effort in `/v1/chat/stream`; model allowlists and effort conflicts are validated at startup.                                                                                                                               |
 
 ## Requirements
 
 - **Node.js** `>= 22.18` (uses built-in `node:sqlite` and native TypeScript execution)
 - **pnpm** + **Vite+ (`vp`)**
 - **Cloudflare CLI (`cf`)** (`v1.1.0+`) for Tunnel & Zero Trust Access provisioning (`cf tunnels run` bundles managed `cloudflared`)
-- **Antigravity CLI (`agy`)** logged in on the host (`agy login`)
+- **Antigravity CLI (`agy`)** logged in (`agy login`, or `pnpm agy:login` when using isolated `AGY_HOME=./data/agy-home`)
 
 ## Quick Start
 
@@ -155,12 +155,18 @@ Set a random `LOCAL_API_KEY` in `.env`:
 openssl rand -hex 32
 ```
 
+(Optional, recommended) Isolate `agy` from your personal `~/.agents/skills`, `~/.gemini/AGENTS.md`, and MCPs by setting `AGY_HOME=./data/agy-home` in `.env` and signing in once inside that folder:
+
+```bash
+pnpm agy:login
+```
+
 Verify your workspace and local `agy` setup:
 
 ```bash
 vp check
 vp test run
-pnpm doctor:antigravity   # runs a live isolated turn against profiles/example
+pnpm doctor:antigravity   # runs a live isolated turn against profiles/
 ```
 
 ## Running Locally
@@ -357,7 +363,13 @@ export async function streamFromOneConnector(params: {
     for (const line of lines) {
       if (!line.startsWith("data:")) continue;
       const event = JSON.parse(line.slice(5).trim()) as
-        | { type: "meta"; requestId: string; sessionId: string; provider: string; title?: string }
+        | {
+            type: "meta";
+            requestId: string;
+            sessionId: string;
+            provider: string;
+            title?: string;
+          }
         | { type: "delta"; text: string }
         | {
             type: "done";

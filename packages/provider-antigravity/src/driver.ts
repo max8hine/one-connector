@@ -14,9 +14,13 @@ import { AgyStreamParser, classifyProviderErrorCode } from "./ndjsonParser.ts";
 
 const STDERR_TAIL_MAX_CHARS = 4_096;
 
+export const AgyEffortSchema = z.enum(["none", "low", "medium", "high", "xhigh", "max"]);
+export type AgyEffort = z.infer<typeof AgyEffortSchema>;
+
 export const AntigravityDriverConfigSchema = z.object({
   binaryPath: z.string().min(1).optional(),
   defaultModel: z.string().min(1).optional(),
+  effort: AgyEffortSchema.optional(),
   extraArgs: z.array(z.string()).default([]),
 });
 
@@ -60,6 +64,7 @@ export interface BuildAgyPrintArgsInput {
   readonly timeoutMs: number;
   readonly settingsPath?: string;
   readonly model?: string;
+  readonly effort?: AgyEffort;
   readonly providerConversationId?: string;
   readonly extraArgs?: readonly string[];
 }
@@ -87,6 +92,9 @@ export function buildAgyPrintArgs(input: BuildAgyPrintArgsInput): string[] {
   }
   if (input.model) {
     args.push("--model", input.model);
+  }
+  if (input.effort) {
+    args.push("--effort", input.effort);
   }
   if (input.providerConversationId) {
     args.push("--conversation", input.providerConversationId);
@@ -222,6 +230,7 @@ export const antigravityProviderDriver: ProviderDriver<AntigravityDriverConfig> 
         timeoutMs: input.timeoutMs,
         settingsPath: input.settingsPath,
         model: resolvedModel,
+        effort: config.effort,
         providerConversationId: input.providerConversationId,
         extraArgs: config.extraArgs,
       });

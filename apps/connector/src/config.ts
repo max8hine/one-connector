@@ -1,4 +1,5 @@
 import path from "node:path";
+import { type AgyEffort, AgyEffortSchema } from "@one-connector/provider-antigravity";
 
 export interface SecurityConfig {
   readonly actorHashSecret: string;
@@ -37,6 +38,8 @@ export interface ConnectorConfig {
   readonly agyBinaryPath?: string;
   readonly agyDefaultModel?: string;
   readonly agyAllowedModels?: readonly string[];
+  readonly agyEffort?: AgyEffort;
+  readonly agyHome?: string;
   readonly enableMockProvider: boolean;
   readonly security?: SecurityConfig;
 }
@@ -71,6 +74,20 @@ function parseAllowedModels(raw: string | undefined): readonly string[] | undefi
   return list.length > 0 ? list : undefined;
 }
 
+const EFFORT_SUFFIXED_MODEL_RE = /-(?:none|low|medium|high|xhigh|max)$/;
+
+function parseAgyEffort(raw: string | undefined): AgyEffort | undefined {
+  const trimmed = raw?.trim();
+  if (!trimmed) return undefined;
+  const parsed = AgyEffortSchema.safeParse(trimmed);
+  if (!parsed.success) {
+    throw new Error(
+      `Invalid AGY_EFFORT (${trimmed}). Expected one of: none, low, medium, high, xhigh, max`,
+    );
+  }
+  return parsed.data;
+}
+
 export function loadConfig(
   env: Readonly<Record<string, string | undefined>> = process.env,
   repoRoot = path.resolve(import.meta.dirname, "../../.."),
@@ -78,6 +95,9 @@ export function loadConfig(
   const localApiKey = env.LOCAL_API_KEY ?? "";
   const agyDefaultModel = env.AGY_DEFAULT_MODEL?.trim() || undefined;
   const agyAllowedModels = parseAllowedModels(env.AGY_ALLOWED_MODELS);
+  const agyEffort = parseAgyEffort(env.AGY_EFFORT);
+  const rawAgyHome = env.AGY_HOME?.trim();
+  const agyHome = rawAgyHome ? path.resolve(repoRoot, rawAgyHome) : undefined;
 
   if (agyAllowedModels) {
     if (!agyDefaultModel || !agyAllowedModels.includes(agyDefaultModel)) {
@@ -85,6 +105,12 @@ export function loadConfig(
         `AGY_DEFAULT_MODEL (${agyDefaultModel ?? "unset"}) must be one of AGY_ALLOWED_MODELS (${agyAllowedModels.join(", ")})`,
       );
     }
+  }
+
+  if (agyEffort && agyDefaultModel && EFFORT_SUFFIXED_MODEL_RE.test(agyDefaultModel)) {
+    throw new Error(
+      `AGY_EFFORT (${agyEffort}) conflicts with effort-suffixed AGY_DEFAULT_MODEL (${agyDefaultModel}); omit AGY_EFFORT or use an unsuffixed base model`,
+    );
   }
 
   return {
@@ -107,6 +133,8 @@ export function loadConfig(
     agyBinaryPath: env.AGY_BINARY_PATH || undefined,
     agyDefaultModel,
     agyAllowedModels,
+    agyEffort,
+    agyHome,
     enableMockProvider: env.ENABLE_MOCK_PROVIDER === "true",
     security: {
       actorHashSecret: env.ACTOR_HASH_SECRET?.trim() || localApiKey || "one-connector-actor-salt",

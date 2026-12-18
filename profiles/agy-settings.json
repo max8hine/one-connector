@@ -1,5 +1,5 @@
 {
   "permissions": {
-    "deny": ["Bash(*)", "Shell(*)", "Write(*)", "Edit(*)", "MultiEdit(*)", "NotebookEdit(*)"]
+    "deny": ["*"]
   }
 }

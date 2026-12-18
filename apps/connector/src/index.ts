@@ -25,16 +25,23 @@ async function main() {
   }
   const initialExpired = db.pruneExpired(config.logRetentionDays, config.sessionTtlDays);
 
+  if (config.agyHome) {
+    fs.mkdirSync(config.agyHome, { recursive: true });
+    console.log(`[one-connector] Using isolated AGY_HOME at ${config.agyHome}`);
+  }
+
   const registry = new ProviderRegistry();
   registry.registerDriver(antigravityProviderDriver);
   registry.registerInstance({
     instanceId: "antigravity",
     driverKind: "antigravity",
     timeoutMs: config.defaultTurnTimeoutMs,
+    envOverrides: config.agyHome ? { HOME: config.agyHome } : undefined,
     defaultModel: config.agyDefaultModel,
     config: {
       binaryPath: config.agyBinaryPath,
       defaultModel: config.agyDefaultModel,
+      effort: config.agyEffort,
       extraArgs: [],
     },
   });

@@ -671,11 +671,32 @@ describe("apps/connector integration", () => {
       AGY_DEFAULT_MODEL: "gemini-4-hydrogen-low",
       AGY_ALLOWED_MODELS: "gemini-4-hydrogen-low",
       MAX_SESSIONS_PER_USER: "8",
+      AGY_HOME: "./data/agy-home",
     });
     expect(validCfg.agyDefaultModel).toBe("gemini-4-hydrogen-low");
     expect(validCfg.agyAllowedModels).toEqual(["gemini-4-hydrogen-low"]);
     expect(validCfg.maxSessionsPerUser).toBe(8);
+    expect(validCfg.agyHome).toBe(path.resolve(import.meta.dirname, "../../..", "data/agy-home"));
     expect(loadConfig({}).maxSessionsPerUser).toBe(5);
+
+    expect(() =>
+      loadConfig({
+        AGY_EFFORT: "bogus",
+      }),
+    ).toThrow(/Invalid AGY_EFFORT/);
+
+    expect(() =>
+      loadConfig({
+        AGY_DEFAULT_MODEL: "gemini-4-hydrogen-low",
+        AGY_EFFORT: "none",
+      }),
+    ).toThrow(/conflicts with effort-suffixed/);
+
+    const baseEffortCfg = loadConfig({
+      AGY_DEFAULT_MODEL: "gemini-4-hydrogen",
+      AGY_EFFORT: "low",
+    });
+    expect(baseEffortCfg.agyEffort).toBe("low");
   });
 
   it("finishes detached turns after client disconnect and serves live + completed answers via GET /v1/sessions/:sessionId", async () => {

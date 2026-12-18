@@ -165,7 +165,8 @@ describe("antigravityProviderDriver (mocked agy binary)", () => {
         wrappedPrompt: "Hello",
         timeoutMs: 12_500,
         settingsPath: "/tmp/profiles/agy-settings.json",
-        model: "gemini-4-neon-high",
+        model: "gemini-4-neon",
+        effort: "none",
         providerConversationId: "conv-123",
       }),
     ).toEqual([
@@ -180,7 +181,9 @@ describe("antigravityProviderDriver (mocked agy binary)", () => {
       "--settings",
       "/tmp/profiles/agy-settings.json",
       "--model",
-      "gemini-4-neon-high",
+      "gemini-4-neon",
+      "--effort",
+      "none",
       "--conversation",
       "conv-123",
     ]);
@@ -324,6 +327,46 @@ describe("antigravityProviderDriver (mocked agy binary)", () => {
         "6b71b18e-980f-40ff-ad47-6f193aa23f17",
         "conv_valid_12345678",
       ]);
+    } finally {
+      fs.rmSync(capturedDir, { recursive: true, force: true });
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("overrides child HOME when envOverrides.HOME is configured (AGY_HOME isolation)", async () => {
+    const capturedDir = fs.mkdtempSync(path.join(os.tmpdir(), "oc-home-env-"));
+    const homeLogPath = path.join(capturedDir, "home.txt");
+    const customHome = path.join(capturedDir, "agy-home");
+    fs.mkdirSync(customHome, { recursive: true });
+
+    const { dir, binPath } = createFakeBinary(`
+      const fs = require("node:fs");
+      fs.writeFileSync(${JSON.stringify(homeLogPath)}, process.env.HOME || "");
+      process.stdout.write(JSON.stringify({
+        event: "result",
+        result: { status: "SUCCESS", response: "OK" }
+      }) + "\\n");
+    `);
+
+    try {
+      const instance = antigravityProviderDriver.create({
+        instanceId: "antigravity",
+        timeoutMs: 10_000,
+        envOverrides: { HOME: customHome },
+        config: { binaryPath: binPath, effort: "low", extraArgs: [] },
+      });
+
+      for await (const _ev of instance.streamTurn({
+        wrappedPrompt: "Hi",
+        profileDir: dir,
+        timeoutMs: 10_000,
+        maxOutputChars: 10_000,
+        signal: new AbortController().signal,
+      })) {
+        // drain
+      }
+
+      expect(fs.readFileSync(homeLogPath, "utf8")).toBe(customHome);
     } finally {
       fs.rmSync(capturedDir, { recursive: true, force: true });
       fs.rmSync(dir, { recursive: true, force: true });

@@ -1,25 +1,7 @@
-# OneConnector — TODO (Deferred / Post-MVP)
+# OneConnector — TODO (Optional / Later)
 
-## Phase 1B — Local React Monitoring Dashboard (`apps/web`)
+- **Auto-start & keep alive on macOS (`launchd` agents):** Right now if you close your terminal, reboot your Mac, or something crashes, `pnpm start` and `pnpm start:tunnel` die until you start them again. Drop two tiny `.plist` files in `~/Library/LaunchAgents/` with `KeepAlive: true` and an explicit `PATH` (`$HOME/.local/share/vite-plus/bin:$HOME/.local/bin:$HOME/Library/pnpm/bin:/opt/homebrew/bin:/usr/bin:/bin`) so macOS babysits both processes in the background like a real server.
 
-- Scaffold Vite+ (`vp`) + React + TypeScript + Tailwind CSS + TanStack Query in `apps/web`, importing schemas/types from `@one-connector/contracts`.
-- Proxy `/admin/*` to `http://127.0.0.1:4311` in dev; build to `apps/web/dist` (already served by `apps/connector` on port `4311` only).
-- Views:
-  - Overview & Live Monitor (source filter, "Hide local tests" toggle, live jobs + Cancel Job via `/admin/events`, manual Run Probe).
-  - Execution Log Viewer (filterable table + expandable drawer for `prompt_preview`, `session_id`, `error_message`, `stderr_tail`).
-  - Local Playground & Profile Inspector (`/admin/playground/stream`).
+- **Quantum-resistant tunnel flex (`cloudflared --post-quantum`):** `pnpm start:tunnel` (`cf tunnels run`) already uses normal TLS and works great. If you ever want post-quantum encryption on the tunnel handshake ("harvest now, decrypt later" protection), `brew install cloudflared` and run `cloudflared tunnel run --post-quantum --token ...` directly. Pure bonus flex, totally optional.
 
-## Local Host Always-On Resilience (macOS — Optional Later)
-
-_(Not configured on the host yet while in hobby stage.)_
-
-- Create user `launchd` agents (`~/Library/LaunchAgents/`) with `KeepAlive: true` and explicit `PATH` (`$HOME/.local/share/vite-plus/bin:$HOME/.local/bin:$HOME/Library/pnpm/bin:/opt/homebrew/bin:/usr/bin:/bin`) for:
-  1. `pnpm start` (`apps/connector`)
-  2. `pnpm start:tunnel` (`cf tunnels run`)
-- Prevent macOS idle sleep from dropping the tunnel (`caffeinate -s` or System Settings → Energy).
-- If `--post-quantum` is desired on the tunnel daemon, optionally install standalone `cloudflared` via `brew install cloudflared` and run `cloudflared tunnel run --post-quantum --token ...`.
-
-## Future Provider Transports
-
-- Add `packages/provider-acp` (`agy acp` and other ACP-compatible agents) implementing `ProviderDriver` from `@one-connector/provider-core` without changing `apps/connector` routing.
-- Verify whether `agy-settings.json` needs additional keys to suppress global user MCP servers / `~/.gemini/AGENTS.md` if `agy` adds an explicit isolation flag in a future release.
+- **Upstream `agy` global-ignore flag check (optional extra layer):** `AGY_HOME=./data/agy-home` already isolates OneConnector from your personal `~/.agents/skills`, `~/.gemini/AGENTS.md`, and personal MCP servers once you run `pnpm agy:login`, and `profiles/agy-settings.json` denies all tools (`["*"]`). If a future `agy` release adds a native `--no-user-config` / skill-disable flag so you don't even need a separate `AGY_HOME` login, we can switch to that too.

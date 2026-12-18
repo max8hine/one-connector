@@ -50,6 +50,12 @@ export function getSessions(params: {
   return fetchJson(`/admin/sessions?${qs.toString()}`);
 }
 
+export function deleteSession(sessionId: string): Promise<{ ok: boolean; sessionId: string }> {
+  return fetchJson(`/admin/sessions/${encodeURIComponent(sessionId)}`, {
+    method: "DELETE",
+  });
+}
+
 export function getLogs(params: {
   source?: string;
   profile?: string;

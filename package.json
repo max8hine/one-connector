@@ -13,6 +13,7 @@
     "start": "node scripts/start.ts",
     "start:tunnel": "node --env-file-if-exists=.env scripts/start-tunnel.ts",
     "stop": "node scripts/stop.ts",
+    "agy:login": "node --env-file-if-exists=.env scripts/agy-login.ts",
     "doctor:antigravity": "pnpm --filter @one-connector/provider-antigravity run doctor",
     "check": "vp check",
     "fmt": "vp fmt",

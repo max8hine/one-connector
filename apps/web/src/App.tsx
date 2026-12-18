@@ -22,6 +22,7 @@ import {
   ShieldCheck,
   Square,
   Terminal,
+  Trash2,
   X,
 } from "lucide-react";
 import type {
@@ -37,6 +38,7 @@ import type {
 } from "@one-connector/contracts";
 import {
   cancelJob,
+  deleteSession,
   getAdminStatus,
   getJobs,
   getLogs,
@@ -61,17 +63,17 @@ import {
 function StatusBadge({ status }: { status: RequestStatus | null | undefined }) {
   if (!status) {
     return (
-      <span className="inline-flex items-center rounded-full border border-zinc-700 bg-zinc-800/80 px-2 py-0.5 text-[11px] font-medium text-zinc-400">
+      <span className="inline-flex items-center rounded-full border border-zinc-200 bg-zinc-100 px-2 py-0.5 text-[11px] font-medium text-zinc-600">
         pending
       </span>
     );
   }
   const styles: Record<RequestStatus, string> = {
-    success: "border-emerald-500/30 bg-emerald-500/10 text-emerald-300",
-    error: "border-rose-500/30 bg-rose-500/10 text-rose-300",
-    busy: "border-amber-500/30 bg-amber-500/10 text-amber-300",
-    aborted: "border-orange-500/30 bg-orange-500/10 text-orange-300",
-    blocked: "border-fuchsia-500/40 bg-fuchsia-500/15 text-fuchsia-200",
+    success: "border-emerald-200 bg-emerald-50 text-emerald-700",
+    error: "border-rose-200 bg-rose-50 text-rose-700",
+    busy: "border-amber-200 bg-amber-50 text-amber-700",
+    aborted: "border-orange-200 bg-orange-50 text-orange-700",
+    blocked: "border-fuchsia-200 bg-fuchsia-50 text-fuchsia-700",
   };
   return (
     <span
@@ -94,11 +96,15 @@ function SourceBadge({
     <span
       className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 font-mono text-[11px] ${
         isTunnel
-          ? "border-sky-500/30 bg-sky-500/10 text-sky-300"
-          : "border-zinc-700/80 bg-zinc-800/80 text-zinc-300"
+          ? "border-sky-200 bg-sky-50 text-sky-700"
+          : "border-zinc-200 bg-zinc-100 text-zinc-700"
       }`}
     >
-      {isTunnel ? <Shield className="h-3 w-3 text-sky-400" /> : <Terminal className="h-3 w-3" />}
+      {isTunnel ? (
+        <Shield className="h-3 w-3 text-sky-600" />
+      ) : (
+        <Terminal className="h-3 w-3 text-zinc-500" />
+      )}
       {sourceId}
     </span>
   );
@@ -120,9 +126,9 @@ function CopyButton({ value, label }: { value: string; label?: string }) {
       type="button"
       onClick={onCopy}
       title={`Copy ${label ?? value}`}
-      className="inline-flex items-center gap-1 rounded px-1 py-0.5 text-[11px] text-zinc-400 transition hover:bg-zinc-800 hover:text-zinc-100"
+      className="inline-flex items-center gap-1 rounded px-1 py-0.5 text-[11px] text-zinc-500 transition hover:bg-zinc-100 hover:text-zinc-900"
     >
-      {copied ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
+      {copied ? <Check className="h-3 w-3 text-emerald-600" /> : <Copy className="h-3 w-3" />}
       {label ? <span>{label}</span> : null}
     </button>
   );
@@ -154,6 +160,8 @@ export function App() {
   const [liveTail, setLiveTail] = useState(true);
   const [freshLogIds, setFreshLogIds] = useState<Record<string, boolean>>({});
   const [probingId, setProbingId] = useState<string | null>(null);
+  const [confirmDeleteSessionId, setConfirmDeleteSessionId] = useState<string | null>(null);
+  const [deletingSessionId, setDeletingSessionId] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
   // Playground drawer state
@@ -417,6 +425,28 @@ export function App() {
     await cancelJob(jobId).catch(() => {});
   };
 
+  const handleDeleteSession = async (sessionId: string) => {
+    setDeletingSessionId(sessionId);
+    try {
+      await deleteSession(sessionId);
+      setSessions((prev) => prev.filter((s) => s.session_id !== sessionId));
+      setConfirmDeleteSessionId((prev) => (prev === sessionId ? null : prev));
+      if (selectedSessionId === sessionId) {
+        setSelectedSessionId(null);
+        setSelectedLogId(null);
+      }
+      if (playgroundSessionPrefill === sessionId) {
+        setPlaygroundSessionPrefill("");
+      }
+      setErrorBanner(null);
+      void refreshData();
+    } catch (err: unknown) {
+      setErrorBanner(err instanceof Error ? err.message : "Failed to delete session");
+    } finally {
+      setDeletingSessionId(null);
+    }
+  };
+
   const handleEmergencyCutoff = async () => {
     setSecurityBusy(true);
     try {
@@ -443,27 +473,27 @@ export function App() {
       : null;
 
   return (
-    <div className="flex min-h-screen flex-col bg-zinc-950 text-zinc-100">
+    <div className="flex min-h-screen flex-col bg-zinc-50 text-zinc-900">
       {/* Top Bar */}
-      <header className="sticky top-0 z-30 border-b border-zinc-800/90 bg-zinc-950/90 backdrop-blur-md">
+      <header className="sticky top-0 z-30 border-b border-zinc-200 bg-white/90 backdrop-blur-md">
         <div className="mx-auto flex max-w-[1600px] flex-wrap items-center justify-between gap-3 px-4 py-3 sm:px-6">
           <div className="flex items-center gap-3">
-            <div className="flex h-8 w-8 items-center justify-center rounded-lg border border-emerald-500/30 bg-emerald-500/10 text-emerald-400">
+            <div className="flex h-8 w-8 items-center justify-center rounded-lg border border-emerald-200 bg-emerald-50 text-emerald-600">
               <Radio className="h-4 w-4" />
             </div>
             <div>
               <div className="flex items-center gap-2.5">
-                <h1 className="text-sm font-semibold tracking-tight text-zinc-100">OneConnector</h1>
+                <h1 className="text-sm font-semibold tracking-tight text-zinc-900">OneConnector</h1>
                 <span
                   className={`inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[11px] font-medium ${
                     sseConnected
-                      ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
-                      : "border-amber-500/30 bg-amber-500/10 text-amber-300"
+                      ? "border-emerald-200 bg-emerald-50 text-emerald-700"
+                      : "border-amber-200 bg-amber-50 text-amber-700"
                   }`}
                 >
                   <span
                     className={`h-1.5 w-1.5 rounded-full ${
-                      sseConnected ? "animate-pulse bg-emerald-400" : "bg-amber-400"
+                      sseConnected ? "animate-pulse bg-emerald-500" : "bg-amber-500"
                     }`}
                   />
                   {sseConnected ? "Live SSE" : "Reconnecting"}
@@ -474,9 +504,11 @@ export function App() {
                   </span>
                 )}
               </div>
-              <p className="text-xs text-zinc-400">
+              <p className="text-xs text-zinc-500">
                 Tunnel reaction monitor — live sessions &amp; execution logs on{" "}
-                <code className="text-zinc-300">127.0.0.1:4311</code>
+                <code className="rounded bg-zinc-100 px-1 py-0.5 text-zinc-700">
+                  127.0.0.1:4311
+                </code>
               </p>
             </div>
           </div>
@@ -486,10 +518,10 @@ export function App() {
             {status?.providers.map((provider) => {
               const color =
                 provider.status === "ready"
-                  ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
+                  ? "border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100/70"
                   : provider.status === "degraded"
-                    ? "border-amber-500/30 bg-amber-500/10 text-amber-300"
-                    : "border-rose-500/30 bg-rose-500/10 text-rose-300";
+                    ? "border-amber-200 bg-amber-50 text-amber-700 hover:bg-amber-100/70"
+                    : "border-rose-200 bg-rose-50 text-rose-700 hover:bg-rose-100/70";
               return (
                 <button
                   key={provider.instanceId}
@@ -500,7 +532,7 @@ export function App() {
                       ? `${provider.instanceId}: ${provider.detail} (click to probe)`
                       : `Probe ${provider.instanceId}`
                   }
-                  className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs font-medium transition hover:brightness-110 ${color}`}
+                  className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs font-medium transition ${color}`}
                 >
                   <Cpu
                     className={`h-3.5 w-3.5 ${probingId === provider.instanceId ? "animate-spin" : ""}`}
@@ -514,19 +546,19 @@ export function App() {
             <button
               type="button"
               onClick={() => setShowSecurityEvents((v) => !v)}
-              className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs font-medium transition ${
+              className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs font-medium shadow-xs transition ${
                 securityState?.status === "cutoff"
-                  ? "border-rose-500/40 bg-rose-500/15 text-rose-200"
-                  : "border-zinc-800 bg-zinc-900 text-zinc-300 hover:border-zinc-700 hover:bg-zinc-800"
+                  ? "border-rose-300 bg-rose-50 text-rose-800 hover:bg-rose-100"
+                  : "border-zinc-200 bg-white text-zinc-700 hover:border-zinc-300 hover:bg-zinc-50"
               }`}
             >
               {securityState?.status === "cutoff" ? (
-                <ShieldAlert className="h-3.5 w-3.5 text-rose-400" />
+                <ShieldAlert className="h-3.5 w-3.5 text-rose-600" />
               ) : (
-                <ShieldCheck className="h-3.5 w-3.5 text-emerald-400" />
+                <ShieldCheck className="h-3.5 w-3.5 text-emerald-600" />
               )}
               <span>Security</span>
-              <span className="rounded bg-zinc-800 px-1.5 py-0.2 font-mono text-[10px] text-zinc-300">
+              <span className="rounded bg-zinc-100 px-1.5 py-0.2 font-mono text-[10px] text-zinc-700">
                 {securityEvents.length}
               </span>
             </button>
@@ -537,7 +569,7 @@ export function App() {
                 disabled={securityBusy}
                 onClick={() => void handleEmergencyCutoff()}
                 title="Immediately cut off all tunnel traffic and cancel active tunnel jobs"
-                className="inline-flex items-center gap-1.5 rounded-md border border-rose-500/40 bg-rose-500/10 px-2.5 py-1.5 text-xs font-medium text-rose-200 transition hover:bg-rose-500/20 disabled:opacity-50"
+                className="inline-flex items-center gap-1.5 rounded-md border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-xs font-medium text-rose-700 transition hover:bg-rose-100 disabled:opacity-50"
               >
                 <Power className="h-3.5 w-3.5" />
                 Cutoff
@@ -547,7 +579,7 @@ export function App() {
             <button
               type="button"
               onClick={() => void refreshData()}
-              className="inline-flex items-center gap-1.5 rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs font-medium text-zinc-300 transition hover:border-zinc-700 hover:bg-zinc-800"
+              className="inline-flex items-center gap-1.5 rounded-md border border-zinc-200 bg-white px-2.5 py-1.5 text-xs font-medium text-zinc-700 shadow-xs transition hover:border-zinc-300 hover:bg-zinc-50"
             >
               <RefreshCw className="h-3.5 w-3.5" />
               Refresh
@@ -559,7 +591,7 @@ export function App() {
                 setPlaygroundSessionPrefill(selectedSessionId ?? "");
                 setPlaygroundOpen(true);
               }}
-              className="inline-flex items-center gap-1.5 rounded-md bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white transition hover:bg-emerald-500"
+              className="inline-flex items-center gap-1.5 rounded-md bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white shadow-xs transition hover:bg-emerald-700"
             >
               <Terminal className="h-3.5 w-3.5" />
               Playground
@@ -570,21 +602,21 @@ export function App() {
 
       <main className="mx-auto flex w-full max-w-[1600px] flex-1 flex-col gap-4 px-4 py-4 sm:px-6">
         {securityState?.status === "cutoff" && (
-          <section className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-rose-500/50 bg-rose-950/40 px-4 py-3.5">
+          <section className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-rose-300 bg-rose-50 px-4 py-3.5 shadow-xs">
             <div className="min-w-0 flex-1">
-              <div className="flex flex-wrap items-center gap-2 text-xs font-semibold text-rose-200">
-                <ShieldAlert className="h-4 w-4 text-rose-400" />
+              <div className="flex flex-wrap items-center gap-2 text-xs font-semibold text-rose-900">
+                <ShieldAlert className="h-4 w-4 text-rose-600" />
                 <span>TUNNEL CUTOFF ACTIVE — External /v1/* traffic is blocked (503)</span>
                 {securityState.trippedBy && (
-                  <span className="rounded border border-rose-500/40 bg-rose-500/20 px-1.5 py-0.5 font-mono text-[10px] uppercase">
+                  <span className="rounded border border-rose-300 bg-rose-100 px-1.5 py-0.5 font-mono text-[10px] uppercase text-rose-800">
                     {securityState.trippedBy}
                   </span>
                 )}
               </div>
-              <p className="mt-1 text-xs text-rose-200/90">
+              <p className="mt-1 text-xs text-rose-800">
                 {securityState.trippedReason ?? "Cut off for safety review."}
               </p>
-              <div className="mt-1 flex flex-wrap items-center gap-x-4 gap-y-1 font-mono text-[11px] text-rose-300/80">
+              <div className="mt-1 flex flex-wrap items-center gap-x-4 gap-y-1 font-mono text-[11px] text-rose-700">
                 {securityState.trippedAt && (
                   <span>tripped: {formatClockTime(securityState.trippedAt)}</span>
                 )}
@@ -604,7 +636,7 @@ export function App() {
               <button
                 type="button"
                 onClick={() => setShowSecurityEvents(true)}
-                className="rounded-md border border-rose-400/40 bg-rose-950/70 px-3 py-1.5 text-xs font-medium text-rose-100 hover:bg-rose-900/60"
+                className="rounded-md border border-rose-300 bg-white px-3 py-1.5 text-xs font-medium text-rose-800 hover:bg-rose-100/60"
               >
                 Inspect Security Log
               </button>
@@ -612,7 +644,7 @@ export function App() {
                 type="button"
                 disabled={securityBusy}
                 onClick={() => void handleResumeTunnel()}
-                className="inline-flex items-center gap-1.5 rounded-md bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-emerald-500 disabled:opacity-50"
+                className="inline-flex items-center gap-1.5 rounded-md bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white shadow-xs transition hover:bg-emerald-700 disabled:opacity-50"
               >
                 <ShieldCheck className="h-3.5 w-3.5" />
                 {securityBusy ? "Resuming..." : "Resume Tunnel"}
@@ -622,18 +654,18 @@ export function App() {
         )}
 
         {showSecurityEvents && (
-          <section className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-4">
+          <section className="rounded-xl border border-zinc-200 bg-white p-4 shadow-xs">
             <div className="mb-3 flex items-center justify-between">
               <div className="flex items-center gap-2">
-                <ShieldAlert className="h-4 w-4 text-amber-400" />
-                <h2 className="text-xs font-semibold uppercase tracking-wider text-zinc-200">
+                <ShieldAlert className="h-4 w-4 text-amber-600" />
+                <h2 className="text-xs font-semibold uppercase tracking-wider text-zinc-700">
                   Security Audit Events ({securityEvents.length})
                 </h2>
               </div>
               <button
                 type="button"
                 onClick={() => setShowSecurityEvents(false)}
-                className="rounded p-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
+                className="rounded p-1 text-zinc-500 hover:bg-zinc-100 hover:text-zinc-900"
                 aria-label="Close security events"
               >
                 <X className="h-4 w-4" />
@@ -642,7 +674,7 @@ export function App() {
             {securityEvents.length === 0 ? (
               <p className="text-xs text-zinc-500">No security events recorded.</p>
             ) : (
-              <div className="max-h-56 divide-y divide-zinc-800/70 overflow-auto rounded-lg border border-zinc-800 bg-zinc-950/60">
+              <div className="max-h-56 divide-y divide-zinc-200 overflow-auto rounded-lg border border-zinc-200 bg-zinc-50/70">
                 {securityEvents.map((ev) => (
                   <div
                     key={ev.id}
@@ -653,18 +685,18 @@ export function App() {
                         <span
                           className={`rounded border px-1.5 py-0.5 font-mono text-[10px] ${
                             ev.severity === "critical"
-                              ? "border-rose-500/40 bg-rose-500/15 text-rose-200"
+                              ? "border-rose-200 bg-rose-50 text-rose-700"
                               : ev.severity === "warn"
-                                ? "border-amber-500/40 bg-amber-500/15 text-amber-200"
-                                : "border-zinc-700 bg-zinc-800 text-zinc-300"
+                                ? "border-amber-200 bg-amber-50 text-amber-700"
+                                : "border-zinc-200 bg-zinc-100 text-zinc-700"
                           }`}
                         >
                           {ev.kind}
                         </span>
-                        <span className="text-zinc-200">{ev.reason}</span>
+                        <span className="text-zinc-800">{ev.reason}</span>
                       </div>
                       {(ev.actor_key || ev.source_id || ev.detail) && (
-                        <div className="mt-1 flex flex-wrap gap-x-3 font-mono text-[11px] text-zinc-400">
+                        <div className="mt-1 flex flex-wrap gap-x-3 font-mono text-[11px] text-zinc-500">
                           {ev.source_id && <span>source={ev.source_id}</span>}
                           {ev.actor_key && <span>actor={ev.actor_key}</span>}
                           {ev.detail && <span className="truncate text-zinc-500">{ev.detail}</span>}
@@ -685,15 +717,15 @@ export function App() {
         )}
 
         {errorBanner && (
-          <div className="flex items-center justify-between rounded-lg border border-rose-500/30 bg-rose-950/40 px-4 py-2.5 text-xs text-rose-200">
+          <div className="flex items-center justify-between rounded-lg border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs text-rose-800">
             <div className="flex items-center gap-2">
-              <AlertTriangle className="h-4 w-4 text-rose-400" />
+              <AlertTriangle className="h-4 w-4 text-rose-600" />
               <span>{errorBanner}</span>
             </div>
             <button
               type="button"
               onClick={() => void refreshData()}
-              className="rounded border border-rose-500/30 px-2 py-0.5 text-rose-200 hover:bg-rose-900/50"
+              className="rounded border border-rose-300 bg-white px-2 py-0.5 font-medium text-rose-700 hover:bg-rose-100/60"
             >
               Retry
             </button>
@@ -702,15 +734,15 @@ export function App() {
 
         {/* KPI Strip */}
         <section className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
-          <div className="rounded-xl border border-zinc-800/90 bg-zinc-900/50 p-3.5">
-            <div className="flex items-center justify-between text-[11px] font-medium text-zinc-400">
+          <div className="rounded-xl border border-zinc-200/90 bg-white p-3.5 shadow-xs">
+            <div className="flex items-center justify-between text-[11px] font-medium text-zinc-500">
               <span>Live Jobs</span>
               <Activity
-                className={`h-3.5 w-3.5 ${liveJobs.length > 0 ? "text-emerald-400" : "text-zinc-600"}`}
+                className={`h-3.5 w-3.5 ${liveJobs.length > 0 ? "text-emerald-600" : "text-zinc-400"}`}
               />
             </div>
             <div className="mt-1.5 flex items-baseline gap-1.5 font-mono text-xl font-semibold tabular-nums">
-              <span className={liveJobs.length > 0 ? "text-emerald-400" : "text-zinc-100"}>
+              <span className={liveJobs.length > 0 ? "text-emerald-600" : "text-zinc-900"}>
                 {liveJobs.length}
               </span>
               <span className="text-xs font-normal text-zinc-500">
@@ -719,19 +751,19 @@ export function App() {
             </div>
           </div>
 
-          <div className="rounded-xl border border-zinc-800/90 bg-zinc-900/50 p-3.5">
-            <div className="flex items-center justify-between text-[11px] font-medium text-zinc-400">
+          <div className="rounded-xl border border-zinc-200/90 bg-white p-3.5 shadow-xs">
+            <div className="flex items-center justify-between text-[11px] font-medium text-zinc-500">
               <span>Requests</span>
-              <div className="flex rounded border border-zinc-800 bg-zinc-950 p-0.5 text-[10px]">
+              <div className="flex rounded border border-zinc-200 bg-zinc-100 p-0.5 text-[10px]">
                 {(["24h", "7d"] as const).map((w) => (
                   <button
                     key={w}
                     type="button"
                     onClick={() => setWindowRange(w)}
-                    className={`rounded px-1.5 py-0.5 transition ${
+                    className={`rounded px-1.5 py-0.5 font-medium transition ${
                       windowRange === w
-                        ? "bg-zinc-800 text-zinc-100"
-                        : "text-zinc-500 hover:text-zinc-300"
+                        ? "bg-white text-zinc-900 shadow-xs"
+                        : "text-zinc-500 hover:text-zinc-800"
                     }`}
                   >
                     {w}
@@ -739,37 +771,37 @@ export function App() {
                 ))}
               </div>
             </div>
-            <div className="mt-1.5 font-mono text-xl font-semibold tabular-nums text-zinc-100">
+            <div className="mt-1.5 font-mono text-xl font-semibold tabular-nums text-zinc-900">
               {summary?.totalRequests ?? 0}
             </div>
           </div>
 
-          <div className="rounded-xl border border-zinc-800/90 bg-zinc-900/50 p-3.5">
-            <div className="flex items-center justify-between text-[11px] font-medium text-zinc-400">
+          <div className="rounded-xl border border-zinc-200/90 bg-white p-3.5 shadow-xs">
+            <div className="flex items-center justify-between text-[11px] font-medium text-zinc-500">
               <span>Success Rate</span>
-              <Server className="h-3.5 w-3.5 text-zinc-600" />
+              <Server className="h-3.5 w-3.5 text-zinc-400" />
             </div>
             <div className="mt-1.5 flex items-baseline gap-2 font-mono text-xl font-semibold tabular-nums">
-              <span className="text-zinc-100">
+              <span className="text-zinc-900">
                 {successRate === null ? "—" : `${successRate}%`}
               </span>
               {summary &&
                 (summary.errorCount > 0 ||
                   summary.abortedCount > 0 ||
                   summary.blockedCount > 0) && (
-                  <span className="text-xs font-normal text-rose-400">
+                  <span className="text-xs font-normal text-rose-600">
                     {summary.errorCount} err · {summary.blockedCount} blocked
                   </span>
                 )}
             </div>
           </div>
 
-          <div className="rounded-xl border border-zinc-800/90 bg-zinc-900/50 p-3.5">
-            <div className="flex items-center justify-between text-[11px] font-medium text-zinc-400">
+          <div className="rounded-xl border border-zinc-200/90 bg-white p-3.5 shadow-xs">
+            <div className="flex items-center justify-between text-[11px] font-medium text-zinc-500">
               <span>Latency (p50 / p95)</span>
-              <Clock className="h-3.5 w-3.5 text-zinc-600" />
+              <Clock className="h-3.5 w-3.5 text-zinc-400" />
             </div>
-            <div className="mt-1.5 font-mono text-base font-semibold tabular-nums text-zinc-100">
+            <div className="mt-1.5 font-mono text-base font-semibold tabular-nums text-zinc-900">
               {formatDurationMs(summary?.medianLatencyMs)}{" "}
               <span className="text-xs font-normal text-zinc-500">
                 / {formatDurationMs(summary?.p95LatencyMs)}
@@ -777,22 +809,22 @@ export function App() {
             </div>
           </div>
 
-          <div className="rounded-xl border border-zinc-800/90 bg-zinc-900/50 p-3.5">
-            <div className="flex items-center justify-between text-[11px] font-medium text-zinc-400">
+          <div className="rounded-xl border border-zinc-200/90 bg-white p-3.5 shadow-xs">
+            <div className="flex items-center justify-between text-[11px] font-medium text-zinc-500">
               <span>Active Sessions</span>
-              <Layers className="h-3.5 w-3.5 text-zinc-600" />
+              <Layers className="h-3.5 w-3.5 text-zinc-400" />
             </div>
-            <div className="mt-1.5 font-mono text-xl font-semibold tabular-nums text-zinc-100">
+            <div className="mt-1.5 font-mono text-xl font-semibold tabular-nums text-zinc-900">
               {sessions.length}
             </div>
           </div>
 
-          <div className="rounded-xl border border-zinc-800/90 bg-zinc-900/50 p-3.5">
-            <div className="flex items-center justify-between text-[11px] font-medium text-zinc-400">
+          <div className="rounded-xl border border-zinc-200/90 bg-white p-3.5 shadow-xs">
+            <div className="flex items-center justify-between text-[11px] font-medium text-zinc-500">
               <span>Tokens (In / Out)</span>
-              <MessageSquare className="h-3.5 w-3.5 text-zinc-600" />
+              <MessageSquare className="h-3.5 w-3.5 text-zinc-400" />
             </div>
-            <div className="mt-1.5 font-mono text-base font-semibold tabular-nums text-zinc-100">
+            <div className="mt-1.5 font-mono text-base font-semibold tabular-nums text-zinc-900">
               {formatTokens(summary?.inputTokens)}{" "}
               <span className="text-xs font-normal text-zinc-500">
                 / {formatTokens(summary?.outputTokens)}
@@ -803,10 +835,10 @@ export function App() {
 
         {/* Live Active Jobs Banner */}
         {liveJobs.length > 0 && (
-          <section className="rounded-xl border border-emerald-500/30 bg-emerald-950/20 p-3.5">
+          <section className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-3.5 shadow-xs">
             <div className="mb-2 flex items-center justify-between">
-              <div className="flex items-center gap-2 text-xs font-semibold text-emerald-300">
-                <span className="h-2 w-2 animate-ping rounded-full bg-emerald-400" />
+              <div className="flex items-center gap-2 text-xs font-semibold text-emerald-800">
+                <span className="h-2 w-2 animate-ping rounded-full bg-emerald-500" />
                 Running Right Now ({liveJobs.length})
               </div>
             </div>
@@ -816,35 +848,37 @@ export function App() {
                 return (
                   <div
                     key={job.id}
-                    className="flex items-center justify-between gap-3 rounded-lg border border-emerald-500/20 bg-zinc-950/80 px-3 py-2"
+                    className="flex items-center justify-between gap-3 rounded-lg border border-emerald-200/90 bg-white px-3 py-2 shadow-xs"
                   >
                     <div className="min-w-0 flex-1">
                       <div className="flex flex-wrap items-center gap-2">
                         <SourceBadge sourceId={job.sourceId} sourceType={job.sourceType} />
-                        <span className="rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-[11px] text-zinc-300">
+                        <span className="rounded bg-zinc-100 px-1.5 py-0.5 font-mono text-[11px] text-zinc-700">
                           {job.profileId}
                         </span>
-                        <span className="font-mono text-[11px] text-emerald-300">{job.state}</span>
-                        <span className="font-mono text-[11px] tabular-nums text-zinc-400">
+                        <span className="font-mono text-[11px] font-medium text-emerald-700">
+                          {job.state}
+                        </span>
+                        <span className="font-mono text-[11px] tabular-nums text-zinc-500">
                           {formatDurationMs(elapsedMs)}
                         </span>
                         {job.pid && (
                           <span className="font-mono text-[11px] text-zinc-500">pid {job.pid}</span>
                         )}
                       </div>
-                      <div className="mt-1 flex items-center gap-2 text-[11px] text-zinc-400">
+                      <div className="mt-1 flex items-center gap-2 text-[11px] text-zinc-500">
                         {job.sessionId ? (
                           <button
                             type="button"
                             onClick={() => setSelectedSessionId(job.sessionId)}
-                            className="font-mono text-sky-300 hover:underline"
+                            className="font-mono font-medium text-sky-700 hover:underline"
                           >
                             session {shortId(job.sessionId)}
                           </button>
                         ) : (
                           <span>no session</span>
                         )}
-                        <span className="text-zinc-600">•</span>
+                        <span className="text-zinc-300">•</span>
                         <span className="truncate font-mono text-zinc-500">req {job.id}</span>
                       </div>
                     </div>
@@ -853,7 +887,7 @@ export function App() {
                       type="button"
                       onClick={() => void handleCancelJob(job.id)}
                       disabled={job.state === "cancelling"}
-                      className="inline-flex shrink-0 items-center gap-1 rounded-md border border-rose-500/40 bg-rose-500/10 px-2.5 py-1 text-xs font-medium text-rose-200 transition hover:bg-rose-500/20 disabled:opacity-50"
+                      className="inline-flex shrink-0 items-center gap-1 rounded-md border border-rose-200 bg-rose-50 px-2.5 py-1 text-xs font-medium text-rose-700 transition hover:bg-rose-100 disabled:opacity-50"
                     >
                       <Square className="h-3 w-3" />
                       {job.state === "cancelling" ? "Stopping..." : "Cancel"}
@@ -866,35 +900,35 @@ export function App() {
         )}
 
         {/* Filter Bar */}
-        <section className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-zinc-800/90 bg-zinc-900/40 px-3.5 py-2.5">
+        <section className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-zinc-200/90 bg-white px-3.5 py-2.5 shadow-xs">
           <div className="flex flex-wrap items-center gap-2">
             <div className="relative">
-              <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-zinc-500" />
+              <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-zinc-400" />
               <input
                 type="text"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
                 placeholder="Search session, prompt, conversation..."
-                className="w-64 rounded-md border border-zinc-800 bg-zinc-950 py-1.5 pr-7 pl-8 text-xs text-zinc-100 placeholder:text-zinc-600 outline-none focus:border-emerald-500"
+                className="w-64 rounded-md border border-zinc-300 bg-white py-1.5 pr-7 pl-8 text-xs text-zinc-900 placeholder:text-zinc-400 outline-none focus:border-emerald-600 focus:ring-2 focus:ring-emerald-500/15"
               />
               {searchQuery && (
                 <button
                   type="button"
                   onClick={() => setSearchQuery("")}
-                  className="absolute top-1/2 right-2 -translate-y-1/2 text-zinc-500 hover:text-zinc-200"
+                  className="absolute top-1/2 right-2 -translate-y-1/2 text-zinc-400 hover:text-zinc-700"
                 >
                   <X className="h-3.5 w-3.5" />
                 </button>
               )}
             </div>
 
-            <div className="flex items-center gap-1.5 text-xs text-zinc-400">
-              <Filter className="h-3.5 w-3.5 text-zinc-500" />
+            <div className="flex items-center gap-1.5 text-xs text-zinc-500">
+              <Filter className="h-3.5 w-3.5 text-zinc-400" />
               <select
                 value={sourceFilter}
                 onChange={(e) => setSourceFilter(e.target.value)}
                 aria-label="Filter by source"
-                className="rounded-md border border-zinc-800 bg-zinc-950 px-2 py-1.5 text-xs text-zinc-200 outline-none focus:border-emerald-500"
+                className="rounded-md border border-zinc-300 bg-white px-2 py-1.5 text-xs text-zinc-800 outline-none focus:border-emerald-600 focus:ring-2 focus:ring-emerald-500/15"
               >
                 <option value="">All sources</option>
                 {availableSources.map((src) => (
@@ -908,7 +942,7 @@ export function App() {
                 value={profileFilter}
                 onChange={(e) => setProfileFilter(e.target.value)}
                 aria-label="Filter by profile"
-                className="rounded-md border border-zinc-800 bg-zinc-950 px-2 py-1.5 text-xs text-zinc-200 outline-none focus:border-emerald-500"
+                className="rounded-md border border-zinc-300 bg-white px-2 py-1.5 text-xs text-zinc-800 outline-none focus:border-emerald-600 focus:ring-2 focus:ring-emerald-500/15"
               >
                 <option value="">All profiles</option>
                 {availableProfiles.map((prof) => (
@@ -922,7 +956,7 @@ export function App() {
                 value={statusFilter}
                 onChange={(e) => setStatusFilter(e.target.value as RequestStatus | "")}
                 aria-label="Filter by status"
-                className="rounded-md border border-zinc-800 bg-zinc-950 px-2 py-1.5 text-xs text-zinc-200 outline-none focus:border-emerald-500"
+                className="rounded-md border border-zinc-300 bg-white px-2 py-1.5 text-xs text-zinc-800 outline-none focus:border-emerald-600 focus:ring-2 focus:ring-emerald-500/15"
               >
                 <option value="">All statuses</option>
                 <option value="success">success</option>
@@ -940,8 +974,8 @@ export function App() {
               onClick={() => setHideLocal((v) => !v)}
               className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs font-medium transition ${
                 hideLocal
-                  ? "border-sky-500/40 bg-sky-500/15 text-sky-200"
-                  : "border-zinc-800 bg-zinc-950 text-zinc-400 hover:text-zinc-200"
+                  ? "border-sky-300 bg-sky-50 text-sky-800"
+                  : "border-zinc-200 bg-white text-zinc-600 hover:border-zinc-300 hover:text-zinc-900"
               }`}
             >
               <EyeOff className="h-3.5 w-3.5" />
@@ -953,8 +987,8 @@ export function App() {
               onClick={() => setLiveTail((v) => !v)}
               className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs font-medium transition ${
                 liveTail
-                  ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-200"
-                  : "border-zinc-800 bg-zinc-950 text-zinc-400 hover:text-zinc-200"
+                  ? "border-emerald-300 bg-emerald-50 text-emerald-800"
+                  : "border-zinc-200 bg-white text-zinc-600 hover:border-zinc-300 hover:text-zinc-900"
               }`}
             >
               {liveTail ? <Pause className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5" />}
@@ -965,7 +999,7 @@ export function App() {
               <button
                 type="button"
                 onClick={() => setSelectedSessionId(null)}
-                className="inline-flex items-center gap-1 rounded-md border border-zinc-700 bg-zinc-800 px-2.5 py-1.5 text-xs text-zinc-200 hover:bg-zinc-700"
+                className="inline-flex items-center gap-1 rounded-md border border-zinc-300 bg-zinc-100 px-2.5 py-1.5 text-xs font-medium text-zinc-700 hover:bg-zinc-200/70"
               >
                 <X className="h-3.5 w-3.5" />
                 Clear session filter
@@ -977,11 +1011,11 @@ export function App() {
         {/* Main Split View: Sessions (Left) + Execution Logs & Inspector (Right) */}
         <section className="grid min-h-[540px] flex-1 grid-cols-1 gap-4 lg:grid-cols-12">
           {/* Left Pane: Sessions */}
-          <div className="flex flex-col overflow-hidden rounded-xl border border-zinc-800/90 bg-zinc-900/30 lg:col-span-4">
-            <div className="flex items-center justify-between border-b border-zinc-800 px-4 py-2.5">
+          <div className="flex flex-col overflow-hidden rounded-xl border border-zinc-200/90 bg-white shadow-xs lg:col-span-4">
+            <div className="flex items-center justify-between border-b border-zinc-200 bg-zinc-50/70 px-4 py-2.5">
               <div className="flex items-center gap-2">
-                <Layers className="h-4 w-4 text-sky-400" />
-                <h2 className="text-xs font-semibold uppercase tracking-wider text-zinc-300">
+                <Layers className="h-4 w-4 text-sky-600" />
+                <h2 className="text-xs font-semibold uppercase tracking-wider text-zinc-700">
                   Sessions ({filteredSessions.length})
                 </h2>
               </div>
@@ -989,14 +1023,14 @@ export function App() {
                 <button
                   type="button"
                   onClick={() => setSelectedSessionId(null)}
-                  className="text-xs text-sky-400 hover:underline"
+                  className="text-xs font-medium text-sky-700 hover:underline"
                 >
                   All sessions
                 </button>
               )}
             </div>
 
-            <div className="flex-1 divide-y divide-zinc-800/70 overflow-y-auto">
+            <div className="flex-1 divide-y divide-zinc-200/80 overflow-y-auto">
               {loading && filteredSessions.length === 0 ? (
                 <div className="p-6 text-center text-xs text-zinc-500">Loading sessions...</div>
               ) : filteredSessions.length === 0 ? (
@@ -1008,12 +1042,15 @@ export function App() {
                 filteredSessions.map((sess) => {
                   const isSelected = selectedSessionId === sess.session_id;
                   const isActive = activeSessionIds.has(sess.session_id);
+                  const isConfirmingDelete = confirmDeleteSessionId === sess.session_id;
+                  const isDeleting = deletingSessionId === sess.session_id;
                   return (
                     <div
                       key={sess.session_id}
                       role="button"
                       tabIndex={0}
                       onClick={() => {
+                        setConfirmDeleteSessionId(null);
                         setSelectedSessionId((prev) =>
                           prev === sess.session_id ? null : sess.session_id,
                         );
@@ -1022,16 +1059,17 @@ export function App() {
                       onKeyDown={(e) => {
                         if (e.key === "Enter" || e.key === " ") {
                           e.preventDefault();
+                          setConfirmDeleteSessionId(null);
                           setSelectedSessionId((prev) =>
                             prev === sess.session_id ? null : sess.session_id,
                           );
                           setSelectedLogId(null);
                         }
                       }}
-                      className={`cursor-pointer px-4 py-3 transition ${
+                      className={`group cursor-pointer px-4 py-3 transition ${
                         isSelected
-                          ? "bg-sky-500/10 ring-1 ring-inset ring-sky-500/40"
-                          : "hover:bg-zinc-800/40"
+                          ? "bg-sky-50/80 ring-1 ring-inset ring-sky-300"
+                          : "hover:bg-zinc-50"
                       }`}
                     >
                       <div className="flex items-start justify-between gap-2">
@@ -1039,28 +1077,64 @@ export function App() {
                           {isActive && (
                             <span
                               title="Active job running in this session"
-                              className="h-2 w-2 animate-pulse rounded-full bg-emerald-400"
+                              className="h-2 w-2 animate-pulse rounded-full bg-emerald-500"
                             />
                           )}
                           <SourceBadge sourceId={sess.source_id} sourceType={sess.source_type} />
-                          <span className="rounded bg-zinc-800/90 px-1.5 py-0.5 font-mono text-[11px] text-zinc-300">
+                          <span className="rounded bg-zinc-100 px-1.5 py-0.5 font-mono text-[11px] text-zinc-700">
                             {sess.profile_id}
                           </span>
                           <span className="font-mono text-[11px] text-zinc-500">
                             {sess.provider_instance_id}
                           </span>
                         </div>
-                        <StatusBadge status={sess.last_status} />
+                        <div
+                          className="flex shrink-0 items-center gap-1.5"
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          <StatusBadge status={sess.last_status} />
+                          {isConfirmingDelete ? (
+                            <div className="flex items-center gap-1">
+                              <button
+                                type="button"
+                                disabled={isDeleting}
+                                onClick={() => void handleDeleteSession(sess.session_id)}
+                                className="rounded border border-rose-300 bg-rose-600 px-1.5 py-0.5 text-[10px] font-medium text-white transition hover:bg-rose-700 disabled:opacity-50"
+                              >
+                                {isDeleting ? "..." : "Delete"}
+                              </button>
+                              <button
+                                type="button"
+                                disabled={isDeleting}
+                                onClick={() => setConfirmDeleteSessionId(null)}
+                                className="rounded border border-zinc-200 bg-white px-1.5 py-0.5 text-[10px] font-medium text-zinc-600 transition hover:bg-zinc-100"
+                              >
+                                Cancel
+                              </button>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              disabled={isDeleting}
+                              onClick={() => setConfirmDeleteSessionId(sess.session_id)}
+                              title="Delete session"
+                              aria-label={`Delete session ${sess.session_id}`}
+                              className="rounded p-1 text-zinc-400 transition hover:bg-rose-50 hover:text-rose-600"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          )}
+                        </div>
                       </div>
 
                       <div className="mt-2 flex flex-wrap items-center gap-x-2 gap-y-1 font-mono text-[11px]">
-                        <span className="text-zinc-200" title={sess.session_id}>
+                        <span className="text-zinc-800" title={sess.session_id}>
                           sid: {shortId(sess.session_id, 10, 6)}
                         </span>
                         <CopyButton value={sess.session_id} label="copy" />
                         {sess.provider_conversation_id && (
                           <span
-                            className="rounded border border-violet-500/30 bg-violet-500/10 px-1.5 py-0.5 text-[10px] text-violet-300"
+                            className="rounded border border-violet-200 bg-violet-50 px-1.5 py-0.5 text-[10px] text-violet-700"
                             title={`Provider conversation ID: ${sess.provider_conversation_id}`}
                           >
                             conv: {shortId(sess.provider_conversation_id, 8, 4)}
@@ -1069,13 +1143,13 @@ export function App() {
                       </div>
 
                       {sess.title && (
-                        <p className="mt-1.5 line-clamp-1 text-xs font-medium text-zinc-100">
+                        <p className="mt-1.5 line-clamp-1 text-xs font-medium text-zinc-900">
                           {sess.title}
                         </p>
                       )}
 
                       {sess.last_prompt_preview && (
-                        <p className="mt-1 line-clamp-2 text-xs text-zinc-400">
+                        <p className="mt-1 line-clamp-2 text-xs text-zinc-600">
                           {sess.last_prompt_preview}
                         </p>
                       )}
@@ -1100,52 +1174,88 @@ export function App() {
           {/* Right Pane: Live Logs + Log Inspector */}
           <div className="flex flex-col gap-4 lg:col-span-8">
             {selectedSession && (
-              <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-sky-500/30 bg-sky-950/20 px-4 py-3">
+              <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-sky-200 bg-sky-50/70 px-4 py-3 shadow-xs">
                 <div className="min-w-0">
                   <div className="flex flex-wrap items-center gap-2">
-                    <span className="text-xs font-semibold text-sky-200">
+                    <span className="text-xs font-semibold text-sky-900">
                       {selectedSession.title ?? "Session Timeline"}
                     </span>
                     <SourceBadge
                       sourceId={selectedSession.source_id}
                       sourceType={selectedSession.source_type}
                     />
-                    <span className="rounded bg-zinc-900 px-1.5 py-0.5 font-mono text-[11px] text-zinc-300">
+                    <span className="rounded border border-zinc-200 bg-white px-1.5 py-0.5 font-mono text-[11px] text-zinc-700">
                       {selectedSession.profile_id} · {selectedSession.provider_instance_id}
                     </span>
                   </div>
-                  <div className="mt-1 flex flex-wrap items-center gap-x-4 gap-y-1 font-mono text-[11px] text-zinc-300">
+                  <div className="mt-1 flex flex-wrap items-center gap-x-4 gap-y-1 font-mono text-[11px] text-zinc-700">
                     <span className="inline-flex items-center gap-1">
                       session_id: {selectedSession.session_id}
                       <CopyButton value={selectedSession.session_id} />
                     </span>
                     {selectedSession.provider_conversation_id && (
-                      <span className="inline-flex items-center gap-1 text-violet-300">
+                      <span className="inline-flex items-center gap-1 text-violet-700">
                         provider_conversation_id: {selectedSession.provider_conversation_id}
                         <CopyButton value={selectedSession.provider_conversation_id} />
                       </span>
                     )}
                   </div>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setPlaygroundSessionPrefill(selectedSession.session_id);
-                    setPlaygroundOpen(true);
-                  }}
-                  className="inline-flex items-center gap-1.5 rounded-md border border-sky-500/40 bg-sky-500/15 px-2.5 py-1 text-xs font-medium text-sky-100 hover:bg-sky-500/25"
-                >
-                  <Terminal className="h-3.5 w-3.5" />
-                  Resume in Playground
-                </button>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPlaygroundSessionPrefill(selectedSession.session_id);
+                      setPlaygroundOpen(true);
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-md border border-sky-300 bg-white px-2.5 py-1 text-xs font-medium text-sky-800 shadow-xs transition hover:bg-sky-100/70"
+                  >
+                    <Terminal className="h-3.5 w-3.5" />
+                    Resume in Playground
+                  </button>
+
+                  {confirmDeleteSessionId === selectedSession.session_id ? (
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={deletingSessionId === selectedSession.session_id}
+                        onClick={() => void handleDeleteSession(selectedSession.session_id)}
+                        className="inline-flex items-center gap-1 rounded-md bg-rose-600 px-2.5 py-1 text-xs font-medium text-white shadow-xs transition hover:bg-rose-700 disabled:opacity-50"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                        {deletingSessionId === selectedSession.session_id
+                          ? "Deleting..."
+                          : "Confirm Delete"}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={deletingSessionId === selectedSession.session_id}
+                        onClick={() => setConfirmDeleteSessionId(null)}
+                        className="rounded-md border border-zinc-300 bg-white px-2 py-1 text-xs font-medium text-zinc-700 hover:bg-zinc-50"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={deletingSessionId === selectedSession.session_id}
+                      onClick={() => setConfirmDeleteSessionId(selectedSession.session_id)}
+                      className="inline-flex items-center gap-1.5 rounded-md border border-rose-200 bg-white px-2.5 py-1 text-xs font-medium text-rose-700 shadow-xs transition hover:bg-rose-50 disabled:opacity-50"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                      Delete Session
+                    </button>
+                  )}
+                </div>
               </div>
             )}
 
-            <div className="flex flex-1 flex-col overflow-hidden rounded-xl border border-zinc-800/90 bg-zinc-900/30">
-              <div className="flex items-center justify-between border-b border-zinc-800 px-4 py-2.5">
+            <div className="flex flex-1 flex-col overflow-hidden rounded-xl border border-zinc-200/90 bg-white shadow-xs">
+              <div className="flex items-center justify-between border-b border-zinc-200 bg-zinc-50/70 px-4 py-2.5">
                 <div className="flex items-center gap-2">
-                  <Activity className="h-4 w-4 text-emerald-400" />
-                  <h2 className="text-xs font-semibold uppercase tracking-wider text-zinc-300">
+                  <Activity className="h-4 w-4 text-emerald-600" />
+                  <h2 className="text-xs font-semibold uppercase tracking-wider text-zinc-700">
                     Execution Logs ({filteredLogs.length})
                   </h2>
                 </div>
@@ -1160,23 +1270,29 @@ export function App() {
                 ) : filteredLogs.length === 0 ? (
                   <div className="p-10 text-center text-xs text-zinc-500">
                     No matching logs yet. Requests hitting{" "}
-                    <code className="text-zinc-300">/v1/chat/stream</code> or{" "}
-                    <code className="text-zinc-300">Playground</code> stream here automatically.
+                    <code className="rounded bg-zinc-100 px-1 py-0.5 text-zinc-700">
+                      /v1/chat/stream
+                    </code>{" "}
+                    or{" "}
+                    <code className="rounded bg-zinc-100 px-1 py-0.5 text-zinc-700">
+                      Playground
+                    </code>{" "}
+                    stream here automatically.
                   </div>
                 ) : (
                   <table className="w-full border-collapse text-left text-xs">
-                    <thead className="sticky top-0 z-10 border-b border-zinc-800 bg-zinc-950/95 text-[11px] font-medium text-zinc-400">
+                    <thead className="sticky top-0 z-10 border-b border-zinc-200 bg-zinc-50/95 text-[11px] font-medium text-zinc-500">
                       <tr>
                         <th className="px-3.5 py-2.5">Time</th>
-                        <th className="px-3 py-2.5">Status</th>
-                        <th className="px-3 py-2.5">Source / Profile</th>
-                        <th className="px-3 py-2.5">Session</th>
-                        <th className="px-3 py-2.5">Prompt / Error</th>
-                        <th className="px-3 py-2.5 text-right">Duration</th>
+                        <th className="px-3.5 py-2.5">Status</th>
+                        <th className="px-3.5 py-2.5">Source / Profile</th>
+                        <th className="px-3.5 py-2.5">Session</th>
+                        <th className="px-3.5 py-2.5">Prompt / Error</th>
+                        <th className="px-3.5 py-2.5 text-right">Duration</th>
                         <th className="px-3.5 py-2.5 text-right">Tokens</th>
                       </tr>
                     </thead>
-                    <tbody className="divide-y divide-zinc-800/60">
+                    <tbody className="divide-y divide-zinc-200/70">
                       {filteredLogs.map((log) => {
                         const isSelected = selectedLogId === log.id;
                         const isFresh = Boolean(freshLogIds[log.id]);
@@ -1188,34 +1304,34 @@ export function App() {
                             }
                             className={`cursor-pointer transition ${
                               isFresh ? "animate-row-flash" : ""
-                            } ${isSelected ? "bg-zinc-800/70" : "hover:bg-zinc-800/35"}`}
+                            } ${isSelected ? "bg-sky-50/80" : "hover:bg-zinc-50"}`}
                           >
                             <td
-                              className="whitespace-nowrap px-3.5 py-2.5 font-mono text-[11px] text-zinc-400"
+                              className="whitespace-nowrap px-3.5 py-2.5 font-mono text-[11px] text-zinc-500"
                               title={log.created_at}
                             >
                               {formatClockTime(log.created_at)}
                             </td>
-                            <td className="whitespace-nowrap px-3 py-2.5">
+                            <td className="whitespace-nowrap px-3.5 py-2.5">
                               <StatusBadge status={log.status} />
                             </td>
-                            <td className="whitespace-nowrap px-3 py-2.5">
+                            <td className="whitespace-nowrap px-3.5 py-2.5">
                               <div className="flex items-center gap-1.5">
                                 <SourceBadge
                                   sourceId={log.source_id}
                                   sourceType={log.source_type}
                                 />
-                                <span className="font-mono text-[11px] text-zinc-300">
+                                <span className="font-mono text-[11px] text-zinc-700">
                                   {log.profile_id}
                                 </span>
                                 {log.source_feature && (
-                                  <span className="rounded bg-zinc-800 px-1 py-0.5 text-[10px] text-zinc-400">
+                                  <span className="rounded bg-zinc-100 px-1 py-0.5 text-[10px] text-zinc-600">
                                     {log.source_feature}
                                   </span>
                                 )}
                               </div>
                             </td>
-                            <td className="whitespace-nowrap px-3 py-2.5 font-mono text-[11px]">
+                            <td className="whitespace-nowrap px-3.5 py-2.5 font-mono text-[11px]">
                               {log.session_id ? (
                                 <button
                                   type="button"
@@ -1223,37 +1339,37 @@ export function App() {
                                     e.stopPropagation();
                                     setSelectedSessionId(log.session_id);
                                   }}
-                                  className="text-sky-300 hover:underline"
+                                  className="font-medium text-sky-700 hover:underline"
                                   title={`Filter session ${log.session_id}`}
                                 >
                                   {shortId(log.session_id, 8, 4)}
                                 </button>
                               ) : (
-                                <span className="text-zinc-600">—</span>
+                                <span className="text-zinc-400">—</span>
                               )}
                               {log.provider_conversation_id && (
                                 <div
-                                  className="text-[10px] text-violet-300/90"
+                                  className="text-[10px] text-violet-700"
                                   title={`Provider conversation ID: ${log.provider_conversation_id}`}
                                 >
                                   conv:{shortId(log.provider_conversation_id, 6, 4)}
                                 </div>
                               )}
                             </td>
-                            <td className="max-w-xs px-3 py-2.5">
-                              <div className="truncate text-zinc-200">
-                                {log.prompt_preview || <span className="text-zinc-500">—</span>}
+                            <td className="max-w-xs px-3.5 py-2.5">
+                              <div className="truncate text-zinc-800">
+                                {log.prompt_preview || <span className="text-zinc-400">—</span>}
                               </div>
                               {log.error_message && (
-                                <div className="mt-0.5 truncate font-mono text-[11px] text-rose-300">
+                                <div className="mt-0.5 truncate font-mono text-[11px] text-rose-700">
                                   {log.error_message}
                                 </div>
                               )}
                             </td>
-                            <td className="whitespace-nowrap px-3 py-2.5 text-right font-mono text-[11px] tabular-nums text-zinc-300">
+                            <td className="whitespace-nowrap px-3.5 py-2.5 text-right font-mono text-[11px] tabular-nums text-zinc-700">
                               {formatDurationMs(log.duration_ms)}
                             </td>
-                            <td className="whitespace-nowrap px-3.5 py-2.5 text-right font-mono text-[11px] tabular-nums text-zinc-400">
+                            <td className="whitespace-nowrap px-3.5 py-2.5 text-right font-mono text-[11px] tabular-nums text-zinc-500">
                               {log.input_tokens !== null || log.output_tokens !== null
                                 ? `${formatTokens(log.input_tokens)} / ${formatTokens(log.output_tokens)}`
                                 : "—"}
@@ -1269,13 +1385,13 @@ export function App() {
 
             {/* Selected Log Inspector */}
             {selectedLog && (
-              <div className="rounded-xl border border-zinc-800 bg-zinc-900/70 p-4">
-                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800 pb-3">
+              <div className="rounded-xl border border-zinc-200 bg-white p-4 shadow-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-200 pb-3">
                   <div className="flex flex-wrap items-center gap-2">
                     <StatusBadge status={selectedLog.status} />
-                    <span className="font-mono text-xs text-zinc-200">req: {selectedLog.id}</span>
+                    <span className="font-mono text-xs text-zinc-800">req: {selectedLog.id}</span>
                     <CopyButton value={selectedLog.id} label="copy id" />
-                    <span className="font-mono text-[11px] text-zinc-400">
+                    <span className="font-mono text-[11px] text-zinc-500">
                       {selectedLog.provider_instance_id} · exit {selectedLog.exit_code ?? "—"} ·{" "}
                       {formatDurationMs(selectedLog.duration_ms)}
                     </span>
@@ -1285,7 +1401,7 @@ export function App() {
                       <button
                         type="button"
                         onClick={() => setSelectedSessionId(selectedLog.session_id)}
-                        className="rounded border border-sky-500/30 bg-sky-500/10 px-2 py-1 text-[11px] text-sky-200 hover:bg-sky-500/20"
+                        className="rounded border border-sky-200 bg-sky-50 px-2 py-1 text-[11px] font-medium text-sky-700 hover:bg-sky-100"
                       >
                         Filter session
                       </button>
@@ -1293,7 +1409,7 @@ export function App() {
                     <button
                       type="button"
                       onClick={() => setSelectedLogId(null)}
-                      className="rounded p-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
+                      className="rounded p-1 text-zinc-500 hover:bg-zinc-100 hover:text-zinc-900"
                       aria-label="Close log inspector"
                     >
                       <X className="h-4 w-4" />
@@ -1302,52 +1418,52 @@ export function App() {
                 </div>
 
                 <div className="mt-3 grid gap-3 sm:grid-cols-2">
-                  <div className="rounded-lg border border-zinc-800 bg-zinc-950/70 p-3">
-                    <div className="text-[11px] font-medium text-zinc-400">Session Identifiers</div>
+                  <div className="rounded-lg border border-zinc-200 bg-zinc-50/70 p-3">
+                    <div className="text-[11px] font-medium text-zinc-500">Session Identifiers</div>
                     <div className="mt-1.5 space-y-1 font-mono text-[11px]">
                       <div className="flex items-center justify-between gap-2">
                         <span className="text-zinc-500">session_id:</span>
-                        <span className="truncate text-sky-300">
+                        <span className="truncate text-sky-700">
                           {selectedLog.session_id ?? "—"}
                         </span>
                       </div>
                       <div className="flex items-center justify-between gap-2">
                         <span className="text-zinc-500">provider_conversation_id:</span>
-                        <span className="truncate text-violet-300">
+                        <span className="truncate text-violet-700">
                           {selectedLog.provider_conversation_id ?? "—"}
                         </span>
                       </div>
                       <div className="flex items-center justify-between gap-2">
                         <span className="text-zinc-500">actor_key:</span>
-                        <span className="truncate text-amber-300">
+                        <span className="truncate text-amber-700">
                           {selectedLog.actor_key ?? "—"}
                         </span>
                       </div>
                       <div className="flex items-center justify-between gap-2">
                         <span className="text-zinc-500">created_at (UTC):</span>
-                        <span className="text-zinc-300">{selectedLog.created_at}</span>
+                        <span className="text-zinc-700">{selectedLog.created_at}</span>
                       </div>
                     </div>
                   </div>
 
-                  <div className="rounded-lg border border-zinc-800 bg-zinc-950/70 p-3">
-                    <div className="text-[11px] font-medium text-zinc-400">Prompt Preview</div>
-                    <pre className="mt-1.5 max-h-24 overflow-auto whitespace-pre-wrap font-mono text-[11px] text-zinc-200">
+                  <div className="rounded-lg border border-zinc-200 bg-zinc-50/70 p-3">
+                    <div className="text-[11px] font-medium text-zinc-500">Prompt Preview</div>
+                    <pre className="mt-1.5 max-h-24 overflow-auto whitespace-pre-wrap font-mono text-[11px] text-zinc-800">
                       {selectedLog.prompt_preview ?? "—"}
                     </pre>
                   </div>
                 </div>
 
                 {(selectedLog.error_message || selectedLog.stderr_tail) && (
-                  <div className="mt-3 rounded-lg border border-rose-500/30 bg-rose-950/30 p-3">
-                    <div className="text-[11px] font-medium text-rose-300">Error &amp; Stderr</div>
+                  <div className="mt-3 rounded-lg border border-rose-200 bg-rose-50/70 p-3">
+                    <div className="text-[11px] font-medium text-rose-800">Error &amp; Stderr</div>
                     {selectedLog.error_message && (
-                      <p className="mt-1 font-mono text-xs text-rose-200">
+                      <p className="mt-1 font-mono text-xs text-rose-700">
                         {selectedLog.error_message}
                       </p>
                     )}
                     {selectedLog.stderr_tail && (
-                      <pre className="mt-2 max-h-36 overflow-auto whitespace-pre-wrap rounded bg-zinc-950/80 p-2.5 font-mono text-[11px] text-zinc-300">
+                      <pre className="mt-2 max-h-36 overflow-auto whitespace-pre-wrap rounded border border-rose-200/80 bg-white p-2.5 font-mono text-[11px] text-zinc-800">
                         {selectedLog.stderr_tail}
                       </pre>
                     )}
