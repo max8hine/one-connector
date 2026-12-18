@@ -15,10 +15,11 @@ Built with **TypeScript**, **Hono**, **Zod**, **Node `node:sqlite`**, and **Vite
 - [Security Measures](#security-measures)
 - [Requirements](#requirements)
 - [Quick Start](#quick-start)
+- [Integration Guide](#integration-guide)
 - [Running Locally](#running-locally)
 - [HTTP / SSE Wire Contract](#http--sse-wire-contract)
-- [Client Integration & Prompt Example](#client-integration--prompt-example)
-- [Multi-Project Profiles](#multi-project-profiles)
+- [TypeScript Client Example](#typescript-client-example)
+- [Global Profile](#global-profile)
 - [Cloudflare Tunnel & Zero Trust Setup](#cloudflare-tunnel--zero-trust-setup)
 - [License](#license)
 
@@ -122,16 +123,16 @@ Key lifecycle invariants:
 
 Because `OneConnector` bridges internet-facing apps to local AI CLIs on your host machine, every layer is designed fail-closed:
 
-| Layer                           | Measure                                                                                  | How It Protects the Host                                                                                                                                                                                                                                                 |
-| ------------------------------- | ---------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| **Network Isolation**           | Dual-port loopback binding (`127.0.0.1` only)                                            | Port `4310` (Tunnel API) is the only port exposed via Cloudflare Tunnel; port `4311` (Admin Dashboard & Playground) is unreachable from the internet.                                                                                                                    |
-| **Zero-Trust Auth**             | Fail-closed Cloudflare Access JWT (`jose` JWKS) + constant-time Bearer                   | When `Cf-Access-Jwt-Assertion` is present, signature, issuer, audience (`CF_ACCESS_AUD`), and `common_name` (`SOURCE_MAP`) must verify—never falling back to `LOCAL_API_KEY`. Stored tokens/client IDs are SHA-256 hashed.                                               |
-| **Subprocess Isolation**        | Allowlisted child `env` + optional `AGY_HOME` + locked CLI settings                      | Spawns CLIs with only `PATH`, `HOME` (or isolated `AGY_HOME=./data/agy-home` so personal skills/MCPs never load), and explicit overrides—never leaking `process.env` secrets. Uses `--sandbox`, `--disable-slash-commands`, and `agy-settings.json` with `deny: ["*"]`.  |
-| **Profile & Session Scoping**   | Strict slug validation + `(source_id, profile_id, provider)` lock                        | Rejects path traversal in `profileId`; rejects cross-source or cross-profile `sessionId` resume attempts with `403` and logs hijack attempts.                                                                                                                            |
-| **Prompt & Payload Guard**      | `16 KB` body limit + `4,000`-char prompt cap + pattern inspection + `<user_input>` fence | Rejects injection/exfiltration patterns (`<\/user_input>`, instruction overrides, `.env`/`~/.ssh` probing, shell RCE payloads) with `400 UNSAFE_PROMPT`, escapes literal tags, and caps output chars per turn (`MAX_OUTPUT_CHARS`).                                      |
-| **Rate Limiting & Concurrency** | Per-actor sliding window + concurrency semaphore                                         | Limits each `X-End-User-Id` or HMAC-hashed `X-End-User-Ip` (`USER_RATE_LIMIT_MAX=20`/hr, raw IPs never stored) and caps concurrent CLI runs (`MAX_CONCURRENT_JOBS=2` → `429 BUSY`).                                                                                      |
-| **Latched Self-Cutoff**         | Automatic circuit breaker persisted in SQLite                                            | Trips on unsafe prompts, repeated auth failures, session hijack attempts, rate-limit floods, global velocity spikes, or consecutive provider errors—cancelling active tunnel jobs and blocking tunnel traffic (`503 CUTOFF`) until manually resumed on `127.0.0.1:4311`. |
-| **Model Pinning**               | `AGY_DEFAULT_MODEL` + `AGY_ALLOWED_MODELS` + `AGY_EFFORT`                                | External callers cannot override the model or effort in `/v1/chat/stream`; model allowlists and effort conflicts are validated at startup.                                                                                                                               |
+| Layer                           | Measure                                                                                  | How It Protects the Host                                                                                                                                                                                                                                                                                                                                                |
+| ------------------------------- | ---------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Network Isolation**           | Dual-port loopback binding (`127.0.0.1` only)                                            | Port `4310` (Tunnel API) is the only port exposed via Cloudflare Tunnel; port `4311` (Admin Dashboard & Playground) is unreachable from the internet.                                                                                                                                                                                                                   |
+| **Zero-Trust Auth**             | Fail-closed Cloudflare Access JWT (`jose` JWKS) + constant-time Bearer                   | When `Cf-Access-Jwt-Assertion` is present, signature, issuer, audience (`CF_ACCESS_AUD`), and `common_name` (`SOURCE_MAP`) must verify—never falling back to `LOCAL_API_KEY`. Stored tokens/client IDs are SHA-256 hashed.                                                                                                                                              |
+| **Subprocess Isolation**        | Allowlisted child `env` + optional `AGY_HOME` + locked CLI settings                      | Spawns CLIs with only `PATH`, `HOME` (or isolated `AGY_HOME=./data/agy-home` so personal skills/MCPs never load), and explicit overrides—never leaking `process.env` secrets. Uses `--sandbox`, `--disable-slash-commands`, and `agy-settings.json` denying all CLI actions (`read_file(*)`, `write_file(*)`, `read_url(*)`, `execute_url(*)`, `command(*)`, `mcp(*)`). |
+| **Session Scoping**             | Single enforced global profile + `(source_id, actor_key, provider)` lock                 | Rejects cross-source, cross-actor, or cross-provider `sessionId` resume attempts with `403` and logs hijack attempts.                                                                                                                                                                                                                                                   |
+| **Prompt & Payload Guard**      | `16 KB` body limit + `4,000`-char prompt cap + pattern inspection + `<user_input>` fence | Rejects injection/exfiltration patterns (`<\/user_input>`, instruction overrides, `.env`/`~/.ssh` probing, shell RCE payloads) with `400 UNSAFE_PROMPT`, escapes literal tags, and caps output chars per turn (`MAX_OUTPUT_CHARS`).                                                                                                                                     |
+| **Rate Limiting & Concurrency** | Per-actor sliding window + concurrency semaphore                                         | Limits each `X-End-User-Id` or HMAC-hashed `X-End-User-Ip` (`USER_RATE_LIMIT_MAX=20`/hr, raw IPs never stored) and caps concurrent CLI runs (`MAX_CONCURRENT_JOBS=2` → `429 BUSY`).                                                                                                                                                                                     |
+| **Latched Self-Cutoff**         | Automatic circuit breaker persisted in SQLite                                            | Trips on unsafe prompts, repeated auth failures, session hijack attempts, rate-limit floods, global velocity spikes, or consecutive provider errors—cancelling active tunnel jobs and blocking tunnel traffic (`503 CUTOFF`) until manually resumed on `127.0.0.1:4311`.                                                                                                |
+| **Model Pinning**               | `AGY_DEFAULT_MODEL` + `AGY_ALLOWED_MODELS` + `AGY_EFFORT`                                | External callers cannot override the model or effort in `/v1/chat/stream`; model allowlists and effort conflicts are validated at startup.                                                                                                                                                                                                                              |
 
 ## Requirements
 
@@ -168,6 +169,79 @@ vp check
 vp test run
 pnpm doctor:antigravity   # runs a live isolated turn against profiles/
 ```
+
+## Integration Guide
+
+> **Audience:** AI coding agents and engineers wiring a client application to `OneConnector`. Follow every step below; refer to [HTTP / SSE Wire Contract](#http--sse-wire-contract) for full payloads and [TypeScript Client Example](#typescript-client-example) for a reference implementation.
+
+### 1. Architecture & Security Boundary
+
+- **Proxy through your backend only:** Route all `OneConnector` calls through a server or edge Worker (e.g. `POST /api/ai`, `GET /api/ai/sessions/:sessionId`, `DELETE /api/ai/sessions/:sessionId`). Keep all credentials server-side; browser code must only talk to your app's own endpoints.
+- **Global profile & model pinning:** `OneConnector` enforces a single global `profiles/` configuration and pinned model server-side. Omit `profileId`, model overrides, and `systemContext` (rejected with `400` unless explicitly enabled).
+
+### 2. Environment & Authentication
+
+Configure these server-side environment variables / secrets in the client app:
+
+| Environment                                 | Base URL (`ONECONNECTOR_URL`)   | Required Auth Headers                                                                                                                                                        |
+| ------------------------------------------- | ------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Local dev**                               | `http://127.0.0.1:4310`         | `Authorization: Bearer <LOCAL_API_KEY>`                                                                                                                                      |
+| **Production (Cloudflare Tunnel + Access)** | `https://<your-connector-host>` | `CF-Access-Client-Id: <CLIENT_ID>`, `CF-Access-Client-Secret: <CLIENT_SECRET>` (plus `Authorization: Bearer <TUNNEL_API_KEY>` if `TUNNEL_API_KEY` is configured on the host) |
+
+### 3. Request Headers
+
+Send these headers on every call (`POST`, `GET`, and `DELETE`):
+
+| Header             | Required    | Purpose                                                                                                  |
+| ------------------ | ----------- | -------------------------------------------------------------------------------------------------------- |
+| `Content-Type`     | On `POST`   | `application/json`                                                                                       |
+| `X-Request-Id`     | Recommended | Per-request UUID (≤ 128 chars) for end-to-end log tracing                                                |
+| `X-Source-Feature` | Recommended | Short feature tag (≤ 64 chars, e.g. `chat-widget`) recorded in logs                                      |
+| `X-End-User-Id`    | Recommended | Authenticated end-user ID for per-user rate limits (`20`/hr) and session cap (`MAX_SESSIONS_PER_USER=5`) |
+| `X-End-User-Ip`    | Recommended | Visitor IP (e.g. from `CF-Connecting-IP`); HMAC-SHA256 hashed server-side, never stored raw              |
+
+**Scope invariant:** Sessions are bound to `(source_id, actor_key, provider)`. Forward the **same** auth and actor headers (`X-End-User-Id` / `X-End-User-Ip`) across `POST`, `GET`, and `DELETE` for a given user, or `OneConnector` returns `403`.
+
+### 4. Endpoints & Streaming Contract
+
+1. **Stream a turn — `POST /v1/chat/stream`**
+   - Body: `{ "provider": "antigravity", "userPrompt": "...", "sessionId"?: "<uuid>", "generateTitle"?: true }` (`userPrompt` ≤ 4,000 chars, total body ≤ 16 KB; use `"mock"` in local offline dev when `ENABLE_MOCK_PROVIDER=true`).
+   - Omit `sessionId` on the first turn; pass the returned UUID on follow-up turns.
+   - Response is `text/event-stream`. Parse `data: <json>` lines and ignore keepalive comment lines starting with `:`:
+     - `meta`: `{ type: "meta", requestId, sessionId, provider, title? }` — **persist `sessionId` immediately** (before `done`) so interrupted first turns can recover.
+     - `delta`: `{ type: "delta", text }` — append `text` to the active assistant message.
+     - `done`: `{ type: "done", sessionId, title?, usage? }` — finalize the turn and persist `title` if present.
+     - `error`: `{ type: "error", code, message }` — handle per the Error Matrix below.
+2. **Sync / recover a session — `GET /v1/sessions/:sessionId`**
+   - Returns `{ sessionId, provider, title, inProgress, requestCount, totalInputTokens, totalOutputTokens, createdAt, updatedAt, turns }`.
+   - Use on page reload, SSE disconnect, or `409 SESSION_BUSY`.
+3. **Delete a session — `DELETE /v1/sessions/:sessionId`**
+   - Deletes SQLite history, cancels any running turn on that session, and cleans the provider cache. Treat `404` as idempotent success.
+4. **Health check — `GET /health`**
+   - Passive readiness check (no auth required, never spawns a CLI turn).
+
+### 5. Reconnect & Error Handling Matrix
+
+| Condition / HTTP Status                    | Error `code`                            | Required Client Behavior                                                                                                                                                                                          |
+| ------------------------------------------ | --------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| SSE disconnect, app backgrounded, or `409` | `SESSION_BUSY`                          | Call `GET /v1/sessions/:sessionId`. While `inProgress === true` (latest turn `status === "running"`), render its `assistantResponse` as live partial output and poll every `1.5–2s` until `inProgress === false`. |
+| `404` or SSE `error`                       | `SESSION_NOT_FOUND` / `SESSION_EXPIRED` | Clear the stored `sessionId` and start a fresh turn (session was evicted by the per-user cap or deleted).                                                                                                         |
+| `429`                                      | `BUSY` / `RATE_LIMITED`                 | Show retryable busy/rate-limit feedback; respect the `Retry-After` response header when present.                                                                                                                  |
+| `503`                                      | `CUTOFF`                                | Show temporary service pause; do not tight-loop retry.                                                                                                                                                            |
+| `403`                                      | `UNSAFE_PROMPT`                         | Reject the prompt in UI; do not auto-retry.                                                                                                                                                                       |
+| `401` / `403`                              | _(auth / scope error)_                  | Verify Access/Bearer credentials and ensure `X-End-User-Id` / `X-End-User-Ip` match the session owner.                                                                                                            |
+| `400` / `413`                              | _(validation / size)_                   | Enforce `userPrompt` ≤ 4,000 chars and request body ≤ 16 KB client-side.                                                                                                                                          |
+
+### 6. Implementation Checklist
+
+An integration is complete when all of the following are verified:
+
+- [ ] Server/Worker proxy routes exist for chat stream (`POST`), session sync (`GET`), and session delete (`DELETE`) with zero credentials in browser bundles.
+- [ ] Auth headers switch cleanly between local Bearer (`http://127.0.0.1:4310`) and production Cloudflare Access Service Token headers via env vars.
+- [ ] `X-Request-Id`, `X-Source-Feature`, and consistent `X-End-User-Id` / `X-End-User-Ip` headers are forwarded on every request.
+- [ ] SSE parser handles chunk boundaries, ignores `:` heartbeat comments, persists `meta.sessionId` immediately on `meta`, streams `delta.text`, and saves `done.title`.
+- [ ] Dropped streams and `409 SESSION_BUSY` fall back to polling `GET /v1/sessions/:sessionId` until `inProgress === false`.
+- [ ] Deleting a chat calls `DELETE /v1/sessions/:sessionId` (treating `404` as success), and `404 SESSION_NOT_FOUND` / `SESSION_EXPIRED` clears stale `sessionId` state.
 
 ## Running Locally
 
@@ -284,11 +358,9 @@ Strictly passive—never spawns a CLI turn or interactive login. Returns uptime,
 - `GET /admin/events` (SSE live job, log, & security updates)
 - `POST /admin/playground/stream`
 
-## Client Integration & Prompt Example
+## TypeScript Client Example
 
-Any backend or edge app (Cloudflare Worker, Next.js API route, Hono service, etc.) can stream from `OneConnector` using standard `fetch` + `ReadableStream`.
-
-### 1. TypeScript Client Example (Cloudflare Worker / Server)
+Any backend or edge app (Cloudflare Worker, Next.js API route, Hono service, etc.) can stream from `OneConnector` using standard `fetch` + `ReadableStream`:
 
 ```ts
 export async function streamFromOneConnector(params: {
@@ -324,6 +396,7 @@ export async function streamFromOneConnector(params: {
   if (params.cfAccessClientId && params.cfAccessClientSecret) {
     headers["CF-Access-Client-Id"] = params.cfAccessClientId;
     headers["CF-Access-Client-Secret"] = params.cfAccessClientSecret;
+    if (params.bearerToken) headers["Authorization"] = `Bearer ${params.bearerToken}`;
   } else if (params.bearerToken) {
     headers["Authorization"] = `Bearer ${params.bearerToken}`;
   }
@@ -386,31 +459,6 @@ export async function streamFromOneConnector(params: {
     }
   }
 }
-```
-
-### 2. Coding-Agent Prompt Example (Hook Up a New Client App)
-
-Paste this prompt into your AI coding assistant inside any client repo to wire it up to `OneConnector` cleanly:
-
-```text
-Integrate this app with OneConnector (`POST ${ONECONNECTOR_URL}/v1/chat/stream`, `GET ${ONECONNECTOR_URL}/v1/sessions/:sessionId`, and `DELETE ${ONECONNECTOR_URL}/v1/sessions/:sessionId`) as a streaming connector endpoint:
-
-1. Never call OneConnector directly from browser client code. Route requests through a server/Worker endpoint (e.g. `POST /api/ai`, `GET /api/ai/sessions/:sessionId`, `DELETE /api/ai/sessions/:sessionId`).
-2. Load credentials from environment/secrets:
-   - Local dev (`ONECONNECTOR_URL=http://127.0.0.1:4310`): send `Authorization: Bearer ${ONECONNECTOR_API_KEY}`.
-   - Production (`ONECONNECTOR_URL=https://connector.example.com`): send `CF-Access-Client-Id` and `CF-Access-Client-Secret` (plus `Authorization: Bearer` if `TUNNEL_API_KEY` is configured).
-3. Forward `X-Request-Id` (UUID), `X-Source-Feature` (e.g. `"chat-widget"`), and visitor identity headers `X-End-User-Id` and/or `X-End-User-Ip` (e.g. from `CF-Connecting-IP`) for per-user rate limiting and per-user session capping (`MAX_SESSIONS_PER_USER=5`).
-4. Send JSON `{ "provider": "antigravity", "userPrompt": "...", "sessionId": "...", "generateTitle": true }`:
-   - Do NOT send `profileId` (OneConnector enforces a single global profile server-side).
-   - Omit `sessionId` on the first turn to create a new session.
-   - Pass an existing `sessionId` UUID on follow-up turns (unknown or evicted IDs return HTTP `404` `SESSION_NOT_FOUND`; concurrent turns on the same session return HTTP `409` `SESSION_BUSY`).
-   - Pass `generateTitle: true` when you want OneConnector to return an updated context-based `title` in `done.title` (and `meta.title` on subsequent turns).
-5. Stream the `text/event-stream` response through to the UI and parse `data:` JSON events (`meta`, `delta`, `done`, `error`):
-   - Persist `meta.sessionId` immediately on `meta` (before `done`) so interrupted first turns can still recover, and persist `done.title` when received.
-   - On stream drop, reconnect, or `409` (`SESSION_BUSY`), call `GET ${ONECONNECTOR_URL}/v1/sessions/:sessionId` (with the same auth + `X-End-User-Id` headers). While `inProgress === true` (latest turn `status === "running"`), display `assistantResponse` as live partial output and poll every ~1.5–2s until `inProgress === false`.
-   - When a user deletes a chat, call `DELETE ${ONECONNECTOR_URL}/v1/sessions/:sessionId` (with the same auth + `X-End-User-Id` headers; treat `404` as already deleted).
-   - If HTTP `404` (`SESSION_NOT_FOUND`) or `error.code === "SESSION_EXPIRED"`, clear the cached `sessionId` and start a fresh turn.
-   - Handle HTTP `429` (`BUSY` / `RATE_LIMITED`) and `503` (`CUTOFF`) gracefully.
 ```
 
 ## Global Profile
