@@ -2,9 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   AlertTriangle,
-  Check,
   Clock,
-  Copy,
   Cpu,
   EyeOff,
   Filter,
@@ -22,7 +20,6 @@ import {
   ShieldCheck,
   Square,
   Terminal,
-  Trash2,
   X,
 } from "lucide-react";
 import type {
@@ -50,39 +47,10 @@ import {
   subscribeAdminEvents,
   tripSecurityCutoff,
 } from "./api";
+import { ExecutionLogCard } from "./components/ExecutionLogCard";
 import { PlaygroundDrawer } from "./components/PlaygroundDrawer";
-import {
-  formatClockTime,
-  formatDurationMs,
-  formatRelativeTime,
-  formatTokens,
-  formatUptime,
-  shortId,
-} from "./format";
-
-function StatusBadge({ status }: { status: RequestStatus | null | undefined }) {
-  if (!status) {
-    return (
-      <span className="inline-flex items-center rounded-full border border-zinc-200 bg-zinc-100 px-2 py-0.5 text-[11px] font-medium text-zinc-600">
-        pending
-      </span>
-    );
-  }
-  const styles: Record<RequestStatus, string> = {
-    success: "border-emerald-200 bg-emerald-50 text-emerald-700",
-    error: "border-rose-200 bg-rose-50 text-rose-700",
-    busy: "border-amber-200 bg-amber-50 text-amber-700",
-    aborted: "border-orange-200 bg-orange-50 text-orange-700",
-    blocked: "border-fuchsia-200 bg-fuchsia-50 text-fuchsia-700",
-  };
-  return (
-    <span
-      className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[11px] font-medium ${styles[status]}`}
-    >
-      {status}
-    </span>
-  );
-}
+import { SessionCard } from "./components/SessionCard";
+import { formatClockTime, formatDurationMs, formatTokens, formatUptime, shortId } from "./format";
 
 function SourceBadge({
   sourceId,
@@ -94,6 +62,7 @@ function SourceBadge({
   const isTunnel = sourceType === "tunnel";
   return (
     <span
+      title={`Source app: ${sourceId} (${isTunnel ? "external Cloudflare Tunnel client" : "local client"})`}
       className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 font-mono text-[11px] ${
         isTunnel
           ? "border-sky-200 bg-sky-50 text-sky-700"
@@ -107,30 +76,6 @@ function SourceBadge({
       )}
       {sourceId}
     </span>
-  );
-}
-
-function CopyButton({ value, label }: { value: string; label?: string }) {
-  const [copied, setCopied] = useState(false);
-
-  const onCopy = (e: React.MouseEvent) => {
-    e.stopPropagation();
-    void navigator.clipboard.writeText(value).then(() => {
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1200);
-    });
-  };
-
-  return (
-    <button
-      type="button"
-      onClick={onCopy}
-      title={`Copy ${label ?? value}`}
-      className="inline-flex items-center gap-1 rounded px-1 py-0.5 text-[11px] text-zinc-500 transition hover:bg-zinc-100 hover:text-zinc-900"
-    >
-      {copied ? <Check className="h-3 w-3 text-emerald-600" /> : <Copy className="h-3 w-3" />}
-      {label ? <span>{label}</span> : null}
-    </button>
   );
 }
 
@@ -151,7 +96,6 @@ export function App() {
   // Filters & view state
   const [windowRange, setWindowRange] = useState<"24h" | "7d">("24h");
   const [sourceFilter, setSourceFilter] = useState<string>("");
-  const [profileFilter, setProfileFilter] = useState<string>("");
   const [statusFilter, setStatusFilter] = useState<RequestStatus | "">("");
   const [hideLocal, setHideLocal] = useState(false);
   const [selectedSessionId, setSelectedSessionId] = useState<string | null>(null);
@@ -173,14 +117,12 @@ export function App() {
 
   const filtersRef = useRef({
     sourceFilter,
-    profileFilter,
     statusFilter,
     hideLocal,
     selectedSessionId,
   });
   filtersRef.current = {
     sourceFilter,
-    profileFilter,
     statusFilter,
     hideLocal,
     selectedSessionId,
@@ -198,13 +140,11 @@ export function App() {
           }),
           getSessions({
             source: sourceFilter || undefined,
-            profile: profileFilter || undefined,
             hideLocal,
             limit: 120,
           }),
           getLogs({
             source: sourceFilter || undefined,
-            profile: profileFilter || undefined,
             status: statusFilter || undefined,
             sessionId: selectedSessionId || undefined,
             hideLocal,
@@ -228,7 +168,7 @@ export function App() {
     } finally {
       setLoading(false);
     }
-  }, [windowRange, sourceFilter, profileFilter, statusFilter, hideLocal, selectedSessionId]);
+  }, [windowRange, sourceFilter, statusFilter, hideLocal, selectedSessionId]);
 
   useEffect(() => {
     void refreshData();
@@ -290,7 +230,6 @@ export function App() {
 
           const matchesFilters =
             (!f.sourceFilter || newLog.source_id === f.sourceFilter) &&
-            (!f.profileFilter || newLog.profile_id === f.profileFilter) &&
             (!f.statusFilter || newLog.status === f.statusFilter) &&
             (!f.selectedSessionId || newLog.session_id === f.selectedSessionId) &&
             (!f.hideLocal || newLog.source_type !== "local");
@@ -315,7 +254,6 @@ export function App() {
           void Promise.all([
             getSessions({
               source: f.sourceFilter || undefined,
-              profile: f.profileFilter || undefined,
               hideLocal: f.hideLocal,
               limit: 120,
             }),
@@ -347,13 +285,6 @@ export function App() {
     return [...set].sort();
   }, [summary, sessions, logs]);
 
-  const availableProfiles = useMemo(() => {
-    const set = new Set<string>();
-    for (const sess of sessions) set.add(sess.profile_id);
-    for (const log of logs) set.add(log.profile_id);
-    return [...set].sort();
-  }, [sessions, logs]);
-
   const activeSessionIds = useMemo(() => {
     const set = new Set<string>();
     for (const job of liveJobs) {
@@ -370,7 +301,6 @@ export function App() {
         s.session_id.toLowerCase().includes(q) ||
         (s.provider_conversation_id?.toLowerCase().includes(q) ?? false) ||
         s.source_id.toLowerCase().includes(q) ||
-        s.profile_id.toLowerCase().includes(q) ||
         (s.title?.toLowerCase().includes(q) ?? false) ||
         (s.last_prompt_preview?.toLowerCase().includes(q) ?? false),
     );
@@ -386,29 +316,15 @@ export function App() {
         (l.provider_conversation_id?.toLowerCase().includes(q) ?? false) ||
         (l.actor_key?.toLowerCase().includes(q) ?? false) ||
         l.source_id.toLowerCase().includes(q) ||
-        l.profile_id.toLowerCase().includes(q) ||
         (l.prompt_preview?.toLowerCase().includes(q) ?? false) ||
         (l.error_message?.toLowerCase().includes(q) ?? false),
     );
   }, [logs, searchQuery]);
 
-  const selectedSession = useMemo(
-    () => sessions.find((s) => s.session_id === selectedSessionId) ?? null,
-    [sessions, selectedSessionId],
-  );
-
-  const selectedLog = useMemo(
-    () =>
-      filteredLogs.find((l) => l.id === selectedLogId) ??
-      logs.find((l) => l.id === selectedLogId) ??
-      null,
-    [filteredLogs, logs, selectedLogId],
-  );
-
   const handleProbe = async (providerId: string) => {
     setProbingId(providerId);
     try {
-      const updated = await probeProvider(providerId, availableProfiles[0] ?? "example");
+      const updated = await probeProvider(providerId);
       setStatus((prev) => {
         if (!prev) return prev;
         return {
@@ -819,7 +735,14 @@ export function App() {
             </div>
           </div>
 
-          <div className="rounded-xl border border-zinc-200/90 bg-white p-3.5 shadow-xs">
+          <div
+            className="rounded-xl border border-zinc-200/90 bg-white p-3.5 shadow-xs"
+            title={
+              summary
+                ? `Input tokens (prompt/context): ${summary.inputTokens.toLocaleString()} · Output tokens (model replies): ${summary.outputTokens.toLocaleString()}`
+                : "Input tokens / Output tokens"
+            }
+          >
             <div className="flex items-center justify-between text-[11px] font-medium text-zinc-500">
               <span>Tokens (In / Out)</span>
               <MessageSquare className="h-3.5 w-3.5 text-zinc-400" />
@@ -827,7 +750,7 @@ export function App() {
             <div className="mt-1.5 font-mono text-base font-semibold tabular-nums text-zinc-900">
               {formatTokens(summary?.inputTokens)}{" "}
               <span className="text-xs font-normal text-zinc-500">
-                / {formatTokens(summary?.outputTokens)}
+                in / {formatTokens(summary?.outputTokens)} out
               </span>
             </div>
           </div>
@@ -853,9 +776,6 @@ export function App() {
                     <div className="min-w-0 flex-1">
                       <div className="flex flex-wrap items-center gap-2">
                         <SourceBadge sourceId={job.sourceId} sourceType={job.sourceType} />
-                        <span className="rounded bg-zinc-100 px-1.5 py-0.5 font-mono text-[11px] text-zinc-700">
-                          {job.profileId}
-                        </span>
                         <span className="font-mono text-[11px] font-medium text-emerald-700">
                           {job.state}
                         </span>
@@ -939,20 +859,6 @@ export function App() {
               </select>
 
               <select
-                value={profileFilter}
-                onChange={(e) => setProfileFilter(e.target.value)}
-                aria-label="Filter by profile"
-                className="rounded-md border border-zinc-300 bg-white px-2 py-1.5 text-xs text-zinc-800 outline-none focus:border-emerald-600 focus:ring-2 focus:ring-emerald-500/15"
-              >
-                <option value="">All profiles</option>
-                {availableProfiles.map((prof) => (
-                  <option key={prof} value={prof}>
-                    {prof}
-                  </option>
-                ))}
-              </select>
-
-              <select
                 value={statusFilter}
                 onChange={(e) => setStatusFilter(e.target.value as RequestStatus | "")}
                 aria-label="Filter by status"
@@ -1008,10 +914,10 @@ export function App() {
           </div>
         </section>
 
-        {/* Main Split View: Sessions (Left) + Execution Logs & Inspector (Right) */}
+        {/* Main Split View: Sessions (Left) + Messenger-style Execution Logs (Right) */}
         <section className="grid min-h-[540px] flex-1 grid-cols-1 gap-4 lg:grid-cols-12">
           {/* Left Pane: Sessions */}
-          <div className="flex flex-col overflow-hidden rounded-xl border border-zinc-200/90 bg-white shadow-xs lg:col-span-4">
+          <aside className="flex flex-col overflow-hidden rounded-xl border border-zinc-200/90 bg-white shadow-xs lg:col-span-4">
             <div className="flex items-center justify-between border-b border-zinc-200 bg-zinc-50/70 px-4 py-2.5">
               <div className="flex items-center gap-2">
                 <Layers className="h-4 w-4 text-sky-600" />
@@ -1030,7 +936,7 @@ export function App() {
               )}
             </div>
 
-            <div className="flex-1 divide-y divide-zinc-200/80 overflow-y-auto">
+            <div className="flex-1 space-y-2 overflow-y-auto bg-zinc-50/40 p-2.5">
               {loading && filteredSessions.length === 0 ? (
                 <div className="p-6 text-center text-xs text-zinc-500">Loading sessions...</div>
               ) : filteredSessions.length === 0 ? (
@@ -1039,438 +945,82 @@ export function App() {
                   live.
                 </div>
               ) : (
-                filteredSessions.map((sess) => {
-                  const isSelected = selectedSessionId === sess.session_id;
-                  const isActive = activeSessionIds.has(sess.session_id);
-                  const isConfirmingDelete = confirmDeleteSessionId === sess.session_id;
-                  const isDeleting = deletingSessionId === sess.session_id;
-                  return (
-                    <div
-                      key={sess.session_id}
-                      role="button"
-                      tabIndex={0}
-                      onClick={() => {
-                        setConfirmDeleteSessionId(null);
-                        setSelectedSessionId((prev) =>
-                          prev === sess.session_id ? null : sess.session_id,
-                        );
-                        setSelectedLogId(null);
-                      }}
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter" || e.key === " ") {
-                          e.preventDefault();
-                          setConfirmDeleteSessionId(null);
-                          setSelectedSessionId((prev) =>
-                            prev === sess.session_id ? null : sess.session_id,
-                          );
-                          setSelectedLogId(null);
-                        }
-                      }}
-                      className={`group cursor-pointer px-4 py-3 transition ${
-                        isSelected
-                          ? "bg-sky-50/80 ring-1 ring-inset ring-sky-300"
-                          : "hover:bg-zinc-50"
-                      }`}
-                    >
-                      <div className="flex items-start justify-between gap-2">
-                        <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-                          {isActive && (
-                            <span
-                              title="Active job running in this session"
-                              className="h-2 w-2 animate-pulse rounded-full bg-emerald-500"
-                            />
-                          )}
-                          <SourceBadge sourceId={sess.source_id} sourceType={sess.source_type} />
-                          <span className="rounded bg-zinc-100 px-1.5 py-0.5 font-mono text-[11px] text-zinc-700">
-                            {sess.profile_id}
-                          </span>
-                          <span className="font-mono text-[11px] text-zinc-500">
-                            {sess.provider_instance_id}
-                          </span>
-                        </div>
-                        <div
-                          className="flex shrink-0 items-center gap-1.5"
-                          onClick={(e) => e.stopPropagation()}
-                        >
-                          <StatusBadge status={sess.last_status} />
-                          {isConfirmingDelete ? (
-                            <div className="flex items-center gap-1">
-                              <button
-                                type="button"
-                                disabled={isDeleting}
-                                onClick={() => void handleDeleteSession(sess.session_id)}
-                                className="rounded border border-rose-300 bg-rose-600 px-1.5 py-0.5 text-[10px] font-medium text-white transition hover:bg-rose-700 disabled:opacity-50"
-                              >
-                                {isDeleting ? "..." : "Delete"}
-                              </button>
-                              <button
-                                type="button"
-                                disabled={isDeleting}
-                                onClick={() => setConfirmDeleteSessionId(null)}
-                                className="rounded border border-zinc-200 bg-white px-1.5 py-0.5 text-[10px] font-medium text-zinc-600 transition hover:bg-zinc-100"
-                              >
-                                Cancel
-                              </button>
-                            </div>
-                          ) : (
-                            <button
-                              type="button"
-                              disabled={isDeleting}
-                              onClick={() => setConfirmDeleteSessionId(sess.session_id)}
-                              title="Delete session"
-                              aria-label={`Delete session ${sess.session_id}`}
-                              className="rounded p-1 text-zinc-400 transition hover:bg-rose-50 hover:text-rose-600"
-                            >
-                              <Trash2 className="h-3.5 w-3.5" />
-                            </button>
-                          )}
-                        </div>
-                      </div>
-
-                      <div className="mt-2 flex flex-wrap items-center gap-x-2 gap-y-1 font-mono text-[11px]">
-                        <span className="text-zinc-800" title={sess.session_id}>
-                          sid: {shortId(sess.session_id, 10, 6)}
-                        </span>
-                        <CopyButton value={sess.session_id} label="copy" />
-                        {sess.provider_conversation_id && (
-                          <span
-                            className="rounded border border-violet-200 bg-violet-50 px-1.5 py-0.5 text-[10px] text-violet-700"
-                            title={`Provider conversation ID: ${sess.provider_conversation_id}`}
-                          >
-                            conv: {shortId(sess.provider_conversation_id, 8, 4)}
-                          </span>
-                        )}
-                      </div>
-
-                      {sess.title && (
-                        <p className="mt-1.5 line-clamp-1 text-xs font-medium text-zinc-900">
-                          {sess.title}
-                        </p>
-                      )}
-
-                      {sess.last_prompt_preview && (
-                        <p className="mt-1 line-clamp-2 text-xs text-zinc-600">
-                          {sess.last_prompt_preview}
-                        </p>
-                      )}
-
-                      <div className="mt-2 flex items-center justify-between text-[11px] text-zinc-500">
-                        <span className="font-mono tabular-nums">
-                          {sess.request_count} {sess.request_count === 1 ? "turn" : "turns"}
-                          {sess.total_input_tokens + sess.total_output_tokens > 0 &&
-                            ` · ${formatTokens(sess.total_input_tokens)}/${formatTokens(sess.total_output_tokens)} tok`}
-                        </span>
-                        <span title={sess.updated_at}>
-                          {formatRelativeTime(sess.updated_at, nowMs)}
-                        </span>
-                      </div>
-                    </div>
-                  );
-                })
-              )}
-            </div>
-          </div>
-
-          {/* Right Pane: Live Logs + Log Inspector */}
-          <div className="flex flex-col gap-4 lg:col-span-8">
-            {selectedSession && (
-              <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-sky-200 bg-sky-50/70 px-4 py-3 shadow-xs">
-                <div className="min-w-0">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="text-xs font-semibold text-sky-900">
-                      {selectedSession.title ?? "Session Timeline"}
-                    </span>
-                    <SourceBadge
-                      sourceId={selectedSession.source_id}
-                      sourceType={selectedSession.source_type}
-                    />
-                    <span className="rounded border border-zinc-200 bg-white px-1.5 py-0.5 font-mono text-[11px] text-zinc-700">
-                      {selectedSession.profile_id} · {selectedSession.provider_instance_id}
-                    </span>
-                  </div>
-                  <div className="mt-1 flex flex-wrap items-center gap-x-4 gap-y-1 font-mono text-[11px] text-zinc-700">
-                    <span className="inline-flex items-center gap-1">
-                      session_id: {selectedSession.session_id}
-                      <CopyButton value={selectedSession.session_id} />
-                    </span>
-                    {selectedSession.provider_conversation_id && (
-                      <span className="inline-flex items-center gap-1 text-violet-700">
-                        provider_conversation_id: {selectedSession.provider_conversation_id}
-                        <CopyButton value={selectedSession.provider_conversation_id} />
-                      </span>
-                    )}
-                  </div>
-                </div>
-                <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setPlaygroundSessionPrefill(selectedSession.session_id);
+                filteredSessions.map((sess) => (
+                  <SessionCard
+                    key={sess.session_id}
+                    session={sess}
+                    isSelected={selectedSessionId === sess.session_id}
+                    isActive={activeSessionIds.has(sess.session_id)}
+                    isConfirmingDelete={confirmDeleteSessionId === sess.session_id}
+                    isDeleting={deletingSessionId === sess.session_id}
+                    nowMs={nowMs}
+                    onSelect={() => {
+                      setConfirmDeleteSessionId(null);
+                      setSelectedSessionId((prev) =>
+                        prev === sess.session_id ? null : sess.session_id,
+                      );
+                      setSelectedLogId(null);
+                    }}
+                    onResume={() => {
+                      setPlaygroundSessionPrefill(sess.session_id);
                       setPlaygroundOpen(true);
                     }}
-                    className="inline-flex items-center gap-1.5 rounded-md border border-sky-300 bg-white px-2.5 py-1 text-xs font-medium text-sky-800 shadow-xs transition hover:bg-sky-100/70"
-                  >
-                    <Terminal className="h-3.5 w-3.5" />
-                    Resume in Playground
-                  </button>
+                    onRequestDelete={() => setConfirmDeleteSessionId(sess.session_id)}
+                    onConfirmDelete={() => void handleDeleteSession(sess.session_id)}
+                    onCancelDelete={() => setConfirmDeleteSessionId(null)}
+                  />
+                ))
+              )}
+            </div>
+          </aside>
 
-                  {confirmDeleteSessionId === selectedSession.session_id ? (
-                    <div className="flex items-center gap-1.5">
-                      <button
-                        type="button"
-                        disabled={deletingSessionId === selectedSession.session_id}
-                        onClick={() => void handleDeleteSession(selectedSession.session_id)}
-                        className="inline-flex items-center gap-1 rounded-md bg-rose-600 px-2.5 py-1 text-xs font-medium text-white shadow-xs transition hover:bg-rose-700 disabled:opacity-50"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                        {deletingSessionId === selectedSession.session_id
-                          ? "Deleting..."
-                          : "Confirm Delete"}
-                      </button>
-                      <button
-                        type="button"
-                        disabled={deletingSessionId === selectedSession.session_id}
-                        onClick={() => setConfirmDeleteSessionId(null)}
-                        className="rounded-md border border-zinc-300 bg-white px-2 py-1 text-xs font-medium text-zinc-700 hover:bg-zinc-50"
-                      >
-                        Cancel
-                      </button>
-                    </div>
-                  ) : (
-                    <button
-                      type="button"
-                      disabled={deletingSessionId === selectedSession.session_id}
-                      onClick={() => setConfirmDeleteSessionId(selectedSession.session_id)}
-                      className="inline-flex items-center gap-1.5 rounded-md border border-rose-200 bg-white px-2.5 py-1 text-xs font-medium text-rose-700 shadow-xs transition hover:bg-rose-50 disabled:opacity-50"
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                      Delete Session
-                    </button>
-                  )}
-                </div>
+          {/* Right Pane: Messenger-style Execution Logs with Inline Details */}
+          <div className="flex flex-col overflow-hidden rounded-xl border border-zinc-200/90 bg-white shadow-xs lg:col-span-8">
+            <div className="flex items-center justify-between border-b border-zinc-200 bg-zinc-50/70 px-4 py-2.5">
+              <div className="flex items-center gap-2">
+                <Activity className="h-4 w-4 text-emerald-600" />
+                <h2 className="text-xs font-semibold uppercase tracking-wider text-zinc-700">
+                  Execution Logs ({filteredLogs.length})
+                </h2>
               </div>
-            )}
-
-            <div className="flex flex-1 flex-col overflow-hidden rounded-xl border border-zinc-200/90 bg-white shadow-xs">
-              <div className="flex items-center justify-between border-b border-zinc-200 bg-zinc-50/70 px-4 py-2.5">
-                <div className="flex items-center gap-2">
-                  <Activity className="h-4 w-4 text-emerald-600" />
-                  <h2 className="text-xs font-semibold uppercase tracking-wider text-zinc-700">
-                    Execution Logs ({filteredLogs.length})
-                  </h2>
-                </div>
-                <span className="text-[11px] text-zinc-500">
-                  Click any row to inspect prompt, session IDs, and stderr
-                </span>
-              </div>
-
-              <div className="flex-1 overflow-auto">
-                {loading && filteredLogs.length === 0 ? (
-                  <div className="p-8 text-center text-xs text-zinc-500">Loading logs...</div>
-                ) : filteredLogs.length === 0 ? (
-                  <div className="p-10 text-center text-xs text-zinc-500">
-                    No matching logs yet. Requests hitting{" "}
-                    <code className="rounded bg-zinc-100 px-1 py-0.5 text-zinc-700">
-                      /v1/chat/stream
-                    </code>{" "}
-                    or{" "}
-                    <code className="rounded bg-zinc-100 px-1 py-0.5 text-zinc-700">
-                      Playground
-                    </code>{" "}
-                    stream here automatically.
-                  </div>
-                ) : (
-                  <table className="w-full border-collapse text-left text-xs">
-                    <thead className="sticky top-0 z-10 border-b border-zinc-200 bg-zinc-50/95 text-[11px] font-medium text-zinc-500">
-                      <tr>
-                        <th className="px-3.5 py-2.5">Time</th>
-                        <th className="px-3.5 py-2.5">Status</th>
-                        <th className="px-3.5 py-2.5">Source / Profile</th>
-                        <th className="px-3.5 py-2.5">Session</th>
-                        <th className="px-3.5 py-2.5">Prompt / Error</th>
-                        <th className="px-3.5 py-2.5 text-right">Duration</th>
-                        <th className="px-3.5 py-2.5 text-right">Tokens</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-zinc-200/70">
-                      {filteredLogs.map((log) => {
-                        const isSelected = selectedLogId === log.id;
-                        const isFresh = Boolean(freshLogIds[log.id]);
-                        return (
-                          <tr
-                            key={log.id}
-                            onClick={() =>
-                              setSelectedLogId((prev) => (prev === log.id ? null : log.id))
-                            }
-                            className={`cursor-pointer transition ${
-                              isFresh ? "animate-row-flash" : ""
-                            } ${isSelected ? "bg-sky-50/80" : "hover:bg-zinc-50"}`}
-                          >
-                            <td
-                              className="whitespace-nowrap px-3.5 py-2.5 font-mono text-[11px] text-zinc-500"
-                              title={log.created_at}
-                            >
-                              {formatClockTime(log.created_at)}
-                            </td>
-                            <td className="whitespace-nowrap px-3.5 py-2.5">
-                              <StatusBadge status={log.status} />
-                            </td>
-                            <td className="whitespace-nowrap px-3.5 py-2.5">
-                              <div className="flex items-center gap-1.5">
-                                <SourceBadge
-                                  sourceId={log.source_id}
-                                  sourceType={log.source_type}
-                                />
-                                <span className="font-mono text-[11px] text-zinc-700">
-                                  {log.profile_id}
-                                </span>
-                                {log.source_feature && (
-                                  <span className="rounded bg-zinc-100 px-1 py-0.5 text-[10px] text-zinc-600">
-                                    {log.source_feature}
-                                  </span>
-                                )}
-                              </div>
-                            </td>
-                            <td className="whitespace-nowrap px-3.5 py-2.5 font-mono text-[11px]">
-                              {log.session_id ? (
-                                <button
-                                  type="button"
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    setSelectedSessionId(log.session_id);
-                                  }}
-                                  className="font-medium text-sky-700 hover:underline"
-                                  title={`Filter session ${log.session_id}`}
-                                >
-                                  {shortId(log.session_id, 8, 4)}
-                                </button>
-                              ) : (
-                                <span className="text-zinc-400">—</span>
-                              )}
-                              {log.provider_conversation_id && (
-                                <div
-                                  className="text-[10px] text-violet-700"
-                                  title={`Provider conversation ID: ${log.provider_conversation_id}`}
-                                >
-                                  conv:{shortId(log.provider_conversation_id, 6, 4)}
-                                </div>
-                              )}
-                            </td>
-                            <td className="max-w-xs px-3.5 py-2.5">
-                              <div className="truncate text-zinc-800">
-                                {log.prompt_preview || <span className="text-zinc-400">—</span>}
-                              </div>
-                              {log.error_message && (
-                                <div className="mt-0.5 truncate font-mono text-[11px] text-rose-700">
-                                  {log.error_message}
-                                </div>
-                              )}
-                            </td>
-                            <td className="whitespace-nowrap px-3.5 py-2.5 text-right font-mono text-[11px] tabular-nums text-zinc-700">
-                              {formatDurationMs(log.duration_ms)}
-                            </td>
-                            <td className="whitespace-nowrap px-3.5 py-2.5 text-right font-mono text-[11px] tabular-nums text-zinc-500">
-                              {log.input_tokens !== null || log.output_tokens !== null
-                                ? `${formatTokens(log.input_tokens)} / ${formatTokens(log.output_tokens)}`
-                                : "—"}
-                            </td>
-                          </tr>
-                        );
-                      })}
-                    </tbody>
-                  </table>
-                )}
-              </div>
+              <span className="text-[11px] text-zinc-500">
+                Click any message to toggle full details
+              </span>
             </div>
 
-            {/* Selected Log Inspector */}
-            {selectedLog && (
-              <div className="rounded-xl border border-zinc-200 bg-white p-4 shadow-xs">
-                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-200 pb-3">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <StatusBadge status={selectedLog.status} />
-                    <span className="font-mono text-xs text-zinc-800">req: {selectedLog.id}</span>
-                    <CopyButton value={selectedLog.id} label="copy id" />
-                    <span className="font-mono text-[11px] text-zinc-500">
-                      {selectedLog.provider_instance_id} · exit {selectedLog.exit_code ?? "—"} ·{" "}
-                      {formatDurationMs(selectedLog.duration_ms)}
-                    </span>
-                  </div>
-                  <div className="flex items-center gap-2">
-                    {selectedLog.session_id && (
-                      <button
-                        type="button"
-                        onClick={() => setSelectedSessionId(selectedLog.session_id)}
-                        className="rounded border border-sky-200 bg-sky-50 px-2 py-1 text-[11px] font-medium text-sky-700 hover:bg-sky-100"
-                      >
-                        Filter session
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      onClick={() => setSelectedLogId(null)}
-                      className="rounded p-1 text-zinc-500 hover:bg-zinc-100 hover:text-zinc-900"
-                      aria-label="Close log inspector"
-                    >
-                      <X className="h-4 w-4" />
-                    </button>
-                  </div>
+            {/* Messenger-style log list */}
+            <div className="flex-1 space-y-2.5 overflow-y-auto bg-zinc-50/40 p-3.5">
+              {loading && filteredLogs.length === 0 ? (
+                <div className="p-8 text-center text-xs text-zinc-500">Loading logs...</div>
+              ) : filteredLogs.length === 0 ? (
+                <div className="p-10 text-center text-xs text-zinc-500">
+                  No matching logs yet. Requests hitting{" "}
+                  <code className="rounded bg-zinc-100 px-1 py-0.5 text-zinc-700">
+                    /v1/chat/stream
+                  </code>{" "}
+                  or{" "}
+                  <code className="rounded bg-zinc-100 px-1 py-0.5 text-zinc-700">Playground</code>{" "}
+                  stream here automatically.
                 </div>
-
-                <div className="mt-3 grid gap-3 sm:grid-cols-2">
-                  <div className="rounded-lg border border-zinc-200 bg-zinc-50/70 p-3">
-                    <div className="text-[11px] font-medium text-zinc-500">Session Identifiers</div>
-                    <div className="mt-1.5 space-y-1 font-mono text-[11px]">
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-zinc-500">session_id:</span>
-                        <span className="truncate text-sky-700">
-                          {selectedLog.session_id ?? "—"}
-                        </span>
-                      </div>
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-zinc-500">provider_conversation_id:</span>
-                        <span className="truncate text-violet-700">
-                          {selectedLog.provider_conversation_id ?? "—"}
-                        </span>
-                      </div>
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-zinc-500">actor_key:</span>
-                        <span className="truncate text-amber-700">
-                          {selectedLog.actor_key ?? "—"}
-                        </span>
-                      </div>
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-zinc-500">created_at (UTC):</span>
-                        <span className="text-zinc-700">{selectedLog.created_at}</span>
-                      </div>
-                    </div>
-                  </div>
-
-                  <div className="rounded-lg border border-zinc-200 bg-zinc-50/70 p-3">
-                    <div className="text-[11px] font-medium text-zinc-500">Prompt Preview</div>
-                    <pre className="mt-1.5 max-h-24 overflow-auto whitespace-pre-wrap font-mono text-[11px] text-zinc-800">
-                      {selectedLog.prompt_preview ?? "—"}
-                    </pre>
-                  </div>
-                </div>
-
-                {(selectedLog.error_message || selectedLog.stderr_tail) && (
-                  <div className="mt-3 rounded-lg border border-rose-200 bg-rose-50/70 p-3">
-                    <div className="text-[11px] font-medium text-rose-800">Error &amp; Stderr</div>
-                    {selectedLog.error_message && (
-                      <p className="mt-1 font-mono text-xs text-rose-700">
-                        {selectedLog.error_message}
-                      </p>
-                    )}
-                    {selectedLog.stderr_tail && (
-                      <pre className="mt-2 max-h-36 overflow-auto whitespace-pre-wrap rounded border border-rose-200/80 bg-white p-2.5 font-mono text-[11px] text-zinc-800">
-                        {selectedLog.stderr_tail}
-                      </pre>
-                    )}
-                  </div>
-                )}
-              </div>
-            )}
+              ) : (
+                filteredLogs.map((log) => (
+                  <ExecutionLogCard
+                    key={log.id}
+                    log={log}
+                    isExpanded={selectedLogId === log.id}
+                    isFresh={Boolean(freshLogIds[log.id])}
+                    showSessionContext={!selectedSessionId}
+                    onToggleExpand={() =>
+                      setSelectedLogId((prev) => (prev === log.id ? null : log.id))
+                    }
+                    onSelectSession={(sid) => {
+                      setSelectedSessionId(sid);
+                      setSelectedLogId(null);
+                    }}
+                  />
+                ))
+              )}
+            </div>
           </div>
         </section>
       </main>

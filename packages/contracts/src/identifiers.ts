@@ -15,12 +15,10 @@ export const SlugIdSchema = z
     "Identifier must start with a letter and contain only letters, digits, _ or -",
   );
 
-export const ProfileIdSchema = SlugIdSchema;
 export const ProviderDriverKindSchema = SlugIdSchema;
 export const ProviderInstanceIdSchema = SlugIdSchema;
 export const SessionIdSchema = z.string().uuid("sessionId must be a valid UUID");
 
-export type ProfileId = z.infer<typeof ProfileIdSchema>;
 export type ProviderDriverKind = z.infer<typeof ProviderDriverKindSchema>;
 export type ProviderInstanceId = z.infer<typeof ProviderInstanceIdSchema>;
 export type SessionId = z.infer<typeof SessionIdSchema>;

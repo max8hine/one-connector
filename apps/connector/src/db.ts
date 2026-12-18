@@ -20,7 +20,6 @@ export interface SessionRecord {
   readonly sessionId: string;
   readonly sourceId: string;
   readonly actorKey: string | null;
-  readonly profileId: string;
   readonly providerInstanceId: string;
   readonly providerConversationId: string | null;
   readonly title: string | null;
@@ -53,7 +52,6 @@ export interface InsertRequestLogInput {
   readonly sourceType: SourceType;
   readonly sourceFeature?: string | null;
   readonly actorKey?: string | null;
-  readonly profileId: string;
   readonly providerInstanceId: string;
   readonly sessionId?: string | null;
   readonly providerConversationId?: string | null;
@@ -80,7 +78,6 @@ export interface InsertSecurityEventInput {
 
 export interface QueryLogsInput {
   readonly source?: string;
-  readonly profile?: string;
   readonly status?: RequestStatus;
   readonly sessionId?: string;
   readonly hideLocal?: boolean;
@@ -90,7 +87,6 @@ export interface QueryLogsInput {
 
 export interface QuerySessionsInput {
   readonly source?: string;
-  readonly profile?: string;
   readonly hideLocal?: boolean;
   readonly limit: number;
   readonly offset: number;
@@ -144,7 +140,6 @@ export class ConnectorDatabase {
         source_type TEXT NOT NULL,
         source_feature TEXT,
         actor_key TEXT,
-        profile_id TEXT NOT NULL,
         provider_instance_id TEXT NOT NULL,
         session_id TEXT,
         provider_conversation_id TEXT,
@@ -163,7 +158,6 @@ export class ConnectorDatabase {
         session_id TEXT PRIMARY KEY,
         source_id TEXT NOT NULL,
         actor_key TEXT,
-        profile_id TEXT NOT NULL,
         provider_instance_id TEXT NOT NULL,
         provider_conversation_id TEXT,
         title TEXT,
@@ -222,6 +216,9 @@ export class ConnectorDatabase {
     if (!columns.some((col) => col.name === "actor_key")) {
       this.#db.exec("ALTER TABLE request_logs ADD COLUMN actor_key TEXT;");
     }
+    if (columns.some((col) => col.name === "profile_id")) {
+      this.#db.exec("ALTER TABLE request_logs DROP COLUMN profile_id;");
+    }
 
     const sessionColumns = this.#db.prepare("PRAGMA table_info(sessions)").all() as Array<{
       name: string;
@@ -243,6 +240,9 @@ export class ConnectorDatabase {
         )
         WHERE actor_key IS NULL;
       `);
+    }
+    if (sessionColumns.some((col) => col.name === "profile_id")) {
+      this.#db.exec("ALTER TABLE sessions DROP COLUMN profile_id;");
     }
 
     this.#db.exec(
@@ -271,13 +271,12 @@ export class ConnectorDatabase {
     readonly fallbackSessionId: string;
     readonly sourceId: string;
     readonly actorKey?: string | null;
-    readonly profileId: string;
     readonly providerInstanceId: string;
   }): SessionRecord {
     if (input.requestedSessionId) {
       const row = this.#db
         .prepare(
-          `SELECT session_id, source_id, actor_key, profile_id, provider_instance_id, provider_conversation_id, title
+          `SELECT session_id, source_id, actor_key, provider_instance_id, provider_conversation_id, title
            FROM sessions WHERE session_id = ?`,
         )
         .get(input.requestedSessionId) as
@@ -285,7 +284,6 @@ export class ConnectorDatabase {
             session_id: string;
             source_id: string;
             actor_key: string | null;
-            profile_id: string;
             provider_instance_id: string;
             provider_conversation_id: string | null;
             title: string | null;
@@ -308,7 +306,6 @@ export class ConnectorDatabase {
         sessionId: row.session_id,
         sourceId: row.source_id,
         actorKey: row.actor_key,
-        profileId: row.profile_id,
         providerInstanceId: row.provider_instance_id,
         providerConversationId: row.provider_conversation_id,
         title: row.title,
@@ -319,16 +316,15 @@ export class ConnectorDatabase {
     const actorKey = input.actorKey ?? null;
     this.#db
       .prepare(
-        `INSERT INTO sessions (session_id, source_id, actor_key, profile_id, provider_instance_id, provider_conversation_id, title)
-         VALUES (?, ?, ?, ?, ?, NULL, NULL)`,
+        `INSERT INTO sessions (session_id, source_id, actor_key, provider_instance_id, provider_conversation_id, title)
+         VALUES (?, ?, ?, ?, NULL, NULL)`,
       )
-      .run(sessionId, input.sourceId, actorKey, input.profileId, input.providerInstanceId);
+      .run(sessionId, input.sourceId, actorKey, input.providerInstanceId);
 
     return {
       sessionId,
       sourceId: input.sourceId,
       actorKey,
-      profileId: input.profileId,
       providerInstanceId: input.providerInstanceId,
       providerConversationId: null,
       title: null,
@@ -584,11 +580,11 @@ export class ConnectorDatabase {
     const row = this.#db
       .prepare(
         `INSERT INTO request_logs (
-           id, source_id, source_type, source_feature, actor_key, profile_id, provider_instance_id,
+           id, source_id, source_type, source_feature, actor_key, provider_instance_id,
            session_id, provider_conversation_id, status, exit_code, duration_ms,
            input_tokens, output_tokens, prompt_preview, error_message, stderr_tail
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-         RETURNING id, source_id, source_type, source_feature, actor_key, profile_id, provider_instance_id,
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         RETURNING id, source_id, source_type, source_feature, actor_key, provider_instance_id,
                    session_id, provider_conversation_id, status, exit_code, duration_ms,
                    input_tokens, output_tokens, prompt_preview, error_message, stderr_tail, created_at`,
       )
@@ -598,7 +594,6 @@ export class ConnectorDatabase {
         input.sourceType,
         input.sourceFeature ?? null,
         input.actorKey ?? null,
-        input.profileId,
         input.providerInstanceId,
         input.sessionId ?? null,
         input.providerConversationId ?? null,
@@ -629,10 +624,6 @@ export class ConnectorDatabase {
       clauses.push("source_id = ?");
       params.push(input.source);
     }
-    if (input.profile) {
-      clauses.push("profile_id = ?");
-      params.push(input.profile);
-    }
     if (input.status) {
       clauses.push("status = ?");
       params.push(input.status);
@@ -650,7 +641,7 @@ export class ConnectorDatabase {
 
     const rows = this.#db
       .prepare(
-        `SELECT id, source_id, source_type, source_feature, actor_key, profile_id, provider_instance_id,
+        `SELECT id, source_id, source_type, source_feature, actor_key, provider_instance_id,
                 session_id, provider_conversation_id, status, exit_code, duration_ms,
                 input_tokens, output_tokens, prompt_preview, error_message, stderr_tail, created_at
          FROM request_logs
@@ -671,10 +662,6 @@ export class ConnectorDatabase {
       clauses.push("s.source_id = ?");
       params.push(input.source);
     }
-    if (input.profile) {
-      clauses.push("s.profile_id = ?");
-      params.push(input.profile);
-    }
     if (input.hideLocal) {
       clauses.push("COALESCE(latest.source_type, '') != 'local'");
       clauses.push("s.source_id != 'local-playground'");
@@ -690,7 +677,6 @@ export class ConnectorDatabase {
            s.session_id,
            s.source_id,
            latest.source_type AS source_type,
-           s.profile_id,
            s.provider_instance_id,
            s.provider_conversation_id,
            s.title,

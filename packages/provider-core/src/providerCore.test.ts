@@ -3,7 +3,6 @@ import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vite-plus/test";
 import {
-  GLOBAL_PROFILE_ID,
   ProfileNotFoundError,
   ProviderRegistry,
   TitleStreamFilter,
@@ -109,7 +108,6 @@ describe("resolveGlobalProfile", () => {
     fs.writeFileSync(path.join(tmpDir, "agy-settings.json"), '{"permissions":{"deny":[]}}');
 
     const resolved = resolveGlobalProfile(tmpDir);
-    expect(resolved.profileId).toBe(GLOBAL_PROFILE_ID);
     expect(resolved.dir).toBe(tmpDir);
     expect(resolved.agentsPath).toBe(path.join(tmpDir, "AGENTS.md"));
     expect(resolved.settingsPath).toBe(path.join(tmpDir, "agy-settings.json"));

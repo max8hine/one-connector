@@ -448,7 +448,6 @@ describe("apps/connector integration", () => {
       sourceId: "local-dev",
       sourceType: "local",
       sourceFeature: null,
-      profileId: "global",
       providerInstanceId: "mock",
       sessionId: null,
       maxDurationMs: 10_000,
@@ -650,7 +649,6 @@ describe("apps/connector integration", () => {
           Authorization: "Bearer wrong-key",
         },
         body: JSON.stringify({
-          profileId: "example",
           provider: "mock",
           userPrompt: "Hello",
         }),
@@ -804,7 +802,6 @@ describe("apps/connector integration", () => {
       fallbackSessionId: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
       sourceId: "web-app-prod",
       actorKey: "user:web-app-prod:u1",
-      profileId: "global",
       providerInstanceId: "mock",
     });
     fx.db.insertSessionTurn({

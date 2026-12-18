@@ -198,10 +198,7 @@ export async function handleChatStreamRequest(
   }
 
   if (req.systemContext && !profile.allowSystemContext) {
-    return c.json(
-      { error: `Profile "${profile.profileId}" does not allow custom systemContext` },
-      400,
-    );
+    return c.json({ error: "Custom systemContext is not allowed" }, 400);
   }
 
   const instance = deps.registry.getInstance(req.provider);
@@ -223,7 +220,6 @@ export async function handleChatStreamRequest(
       fallbackSessionId: crypto.randomUUID(),
       sourceId: source.sourceId,
       actorKey,
-      profileId: profile.profileId,
       providerInstanceId: instance.instanceId,
     });
   } catch (error) {
@@ -234,7 +230,6 @@ export async function handleChatStreamRequest(
         sourceType: source.sourceType,
         sourceFeature,
         actorKey,
-        profileId: profile.profileId,
         providerInstanceId: instance.instanceId,
         sessionId: req.sessionId ?? null,
         status: "error",
@@ -267,7 +262,6 @@ export async function handleChatStreamRequest(
         sourceType: source.sourceType,
         sourceFeature,
         actorKey,
-        profileId: profile.profileId,
         providerInstanceId: instance.instanceId,
         sessionId: req.sessionId ?? null,
         status: "blocked",
@@ -300,7 +294,6 @@ export async function handleChatStreamRequest(
       sourceType: source.sourceType,
       sourceFeature,
       actorKey,
-      profileId: profile.profileId,
       providerInstanceId: instance.instanceId,
       sessionId: session.sessionId,
       providerConversationId: session.providerConversationId,
@@ -326,7 +319,6 @@ export async function handleChatStreamRequest(
     sourceId: source.sourceId,
     sourceType: source.sourceType,
     sourceFeature,
-    profileId: profile.profileId,
     providerInstanceId: instance.instanceId,
     sessionId: session.sessionId,
     maxDurationMs: deps.config.defaultTurnTimeoutMs,
@@ -339,7 +331,6 @@ export async function handleChatStreamRequest(
       sourceType: source.sourceType,
       sourceFeature,
       actorKey,
-      profileId: profile.profileId,
       providerInstanceId: instance.instanceId,
       sessionId: session.sessionId,
       providerConversationId: session.providerConversationId,
@@ -495,7 +486,6 @@ export async function handleChatStreamRequest(
         sourceType: source.sourceType,
         sourceFeature,
         actorKey,
-        profileId: profile.profileId,
         providerInstanceId: instance.instanceId,
         sessionId: session.sessionId,
         providerConversationId,

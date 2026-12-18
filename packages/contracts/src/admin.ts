@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { ProfileIdSchema, ProviderInstanceIdSchema } from "./identifiers.ts";
+import { ProviderInstanceIdSchema } from "./identifiers.ts";
 import { ProviderStatusSnapshotSchema } from "./provider.ts";
 
 export const SourceTypeSchema = z.enum(["tunnel", "local"]);
@@ -23,7 +23,6 @@ export const LiveJobSnapshotSchema = z.object({
   sourceId: z.string().min(1),
   sourceType: SourceTypeSchema,
   sourceFeature: z.string().nullable(),
-  profileId: ProfileIdSchema,
   providerInstanceId: ProviderInstanceIdSchema,
   sessionId: z.string().nullable(),
   state: LiveJobStateSchema,
@@ -39,7 +38,6 @@ export const RequestLogRowSchema = z.object({
   source_type: SourceTypeSchema,
   source_feature: z.string().nullable(),
   actor_key: z.string().nullable(),
-  profile_id: z.string(),
   provider_instance_id: z.string(),
   session_id: z.string().nullable(),
   provider_conversation_id: z.string().nullable(),
@@ -94,7 +92,6 @@ export const SessionSummarySchema = z.object({
   session_id: z.string(),
   source_id: z.string(),
   source_type: SourceTypeSchema.nullable(),
-  profile_id: z.string(),
   provider_instance_id: z.string(),
   provider_conversation_id: z.string().nullable(),
   title: z.string().nullable(),

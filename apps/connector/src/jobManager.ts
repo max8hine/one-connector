@@ -2,7 +2,6 @@ import type {
   AdminEvent,
   LiveJobSnapshot,
   LiveJobState,
-  ProfileId,
   ProviderInstanceId,
   RequestLogRow,
   SecurityEventRow,
@@ -139,7 +138,6 @@ export class JobManager {
     readonly sourceId: string;
     readonly sourceType: SourceType;
     readonly sourceFeature: string | null;
-    readonly profileId: ProfileId;
     readonly providerInstanceId: ProviderInstanceId;
     readonly sessionId: string | null;
     readonly maxDurationMs: number;
@@ -155,7 +153,6 @@ export class JobManager {
         sourceId: input.sourceId,
         sourceType: input.sourceType,
         sourceFeature: input.sourceFeature,
-        profileId: input.profileId,
         providerInstanceId: input.providerInstanceId,
         sessionId: input.sessionId,
         state: "starting",

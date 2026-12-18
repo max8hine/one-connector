@@ -98,7 +98,6 @@ export function createAdminApp(deps: AdminServerDeps): Hono {
 
   app.get("/admin/logs", (c) => {
     const source = c.req.query("source") || undefined;
-    const profile = c.req.query("profile") || undefined;
     const sessionId = c.req.query("sessionId") || undefined;
     const hideLocal = c.req.query("hideLocal") === "true";
     const rawStatus = c.req.query("status");
@@ -115,7 +114,6 @@ export function createAdminApp(deps: AdminServerDeps): Hono {
 
     const rows = deps.db.queryLogs({
       source,
-      profile,
       status: parsedStatus?.data,
       sessionId,
       hideLocal,
@@ -127,7 +125,6 @@ export function createAdminApp(deps: AdminServerDeps): Hono {
 
   app.get("/admin/sessions", (c) => {
     const source = c.req.query("source") || undefined;
-    const profile = c.req.query("profile") || undefined;
     const hideLocal = c.req.query("hideLocal") === "true";
     const limit = Math.min(
       200,
@@ -137,7 +134,6 @@ export function createAdminApp(deps: AdminServerDeps): Hono {
 
     const sessions = deps.db.querySessions({
       source,
-      profile,
       hideLocal,
       limit,
       offset,

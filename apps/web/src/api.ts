@@ -38,13 +38,11 @@ export function getSummary(params: {
 
 export function getSessions(params: {
   source?: string;
-  profile?: string;
   hideLocal?: boolean;
   limit?: number;
 }): Promise<{ sessions: SessionSummary[]; limit: number; offset: number }> {
   const qs = new URLSearchParams();
   if (params.source) qs.set("source", params.source);
-  if (params.profile) qs.set("profile", params.profile);
   if (params.hideLocal) qs.set("hideLocal", "true");
   qs.set("limit", String(params.limit ?? 100));
   return fetchJson(`/admin/sessions?${qs.toString()}`);
@@ -58,7 +56,6 @@ export function deleteSession(sessionId: string): Promise<{ ok: boolean; session
 
 export function getLogs(params: {
   source?: string;
-  profile?: string;
   status?: RequestStatus;
   sessionId?: string;
   hideLocal?: boolean;
@@ -66,7 +63,6 @@ export function getLogs(params: {
 }): Promise<{ logs: RequestLogRow[]; limit: number; offset: number }> {
   const qs = new URLSearchParams();
   if (params.source) qs.set("source", params.source);
-  if (params.profile) qs.set("profile", params.profile);
   if (params.status) qs.set("status", params.status);
   if (params.sessionId) qs.set("sessionId", params.sessionId);
   if (params.hideLocal) qs.set("hideLocal", "true");
@@ -86,14 +82,10 @@ export function cancelJob(jobId: string): Promise<{ ok: boolean; jobId: string }
   return fetchJson(`/admin/jobs/${encodeURIComponent(jobId)}/cancel`, { method: "POST" });
 }
 
-export function probeProvider(
-  providerId: string,
-  profile = "example",
-): Promise<ProviderStatusSnapshot> {
-  return fetchJson(
-    `/admin/providers/${encodeURIComponent(providerId)}/probe?profile=${encodeURIComponent(profile)}`,
-    { method: "POST" },
-  );
+export function probeProvider(providerId: string): Promise<ProviderStatusSnapshot> {
+  return fetchJson(`/admin/providers/${encodeURIComponent(providerId)}/probe`, {
+    method: "POST",
+  });
 }
 
 export function getSecurity(limit = 50): Promise<AdminSecurityResponse> {
