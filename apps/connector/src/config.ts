@@ -35,6 +35,7 @@ export interface ConnectorConfig {
   readonly cfAccessTeamDomain?: string;
   readonly cfAccessAud?: string;
   readonly sourceMap: Readonly<Record<string, string>>;
+  readonly sourceModelMap?: Readonly<Record<string, string>>;
   readonly agyBinaryPath?: string;
   readonly agyDefaultModel?: string;
   readonly agyAllowedModels?: readonly string[];
@@ -50,11 +51,32 @@ function parseIntEnv(value: string | undefined, fallback: number): number {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
 }
 
+function parseNonNegativeIntEnv(value: string | undefined, fallback: number): number {
+  if (value === undefined || value.trim().length === 0) return fallback;
+  const parsed = Number.parseInt(value, 10);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : fallback;
+}
+
 function parseSourceMap(raw: string | undefined): Record<string, string> {
   if (!raw || raw.trim().length === 0) return {};
   const parsed: unknown = JSON.parse(raw);
   if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
     throw new Error("SOURCE_MAP must be a JSON object mapping client IDs to source labels");
+  }
+  const result: Record<string, string> = {};
+  for (const [k, v] of Object.entries(parsed)) {
+    if (typeof v === "string" && v.trim().length > 0) {
+      result[k.trim()] = v.trim();
+    }
+  }
+  return result;
+}
+
+function parseSourceModelMap(raw: string | undefined): Record<string, string> {
+  if (!raw || raw.trim().length === 0) return {};
+  const parsed: unknown = JSON.parse(raw);
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    throw new Error("SOURCE_MODEL_MAP must be a JSON object mapping source IDs to model names");
   }
   const result: Record<string, string> = {};
   for (const [k, v] of Object.entries(parsed)) {
@@ -96,6 +118,7 @@ export function loadConfig(
   const agyDefaultModel = env.AGY_DEFAULT_MODEL?.trim() || undefined;
   const agyAllowedModels = parseAllowedModels(env.AGY_ALLOWED_MODELS);
   const agyEffort = parseAgyEffort(env.AGY_EFFORT);
+  const sourceModelMap = parseSourceModelMap(env.SOURCE_MODEL_MAP);
   const rawAgyHome = env.AGY_HOME?.trim();
   const agyHome = rawAgyHome ? path.resolve(repoRoot, rawAgyHome) : undefined;
 
@@ -105,12 +128,29 @@ export function loadConfig(
         `AGY_DEFAULT_MODEL (${agyDefaultModel ?? "unset"}) must be one of AGY_ALLOWED_MODELS (${agyAllowedModels.join(", ")})`,
       );
     }
+    for (const [sourceId, model] of Object.entries(sourceModelMap)) {
+      if (!agyAllowedModels.includes(model)) {
+        throw new Error(
+          `SOURCE_MODEL_MAP[${sourceId}] (${model}) must be one of AGY_ALLOWED_MODELS (${agyAllowedModels.join(", ")})`,
+        );
+      }
+    }
   }
 
   if (agyEffort && agyDefaultModel && EFFORT_SUFFIXED_MODEL_RE.test(agyDefaultModel)) {
     throw new Error(
       `AGY_EFFORT (${agyEffort}) conflicts with effort-suffixed AGY_DEFAULT_MODEL (${agyDefaultModel}); omit AGY_EFFORT or use an unsuffixed base model`,
     );
+  }
+
+  if (agyEffort) {
+    for (const [sourceId, model] of Object.entries(sourceModelMap)) {
+      if (EFFORT_SUFFIXED_MODEL_RE.test(model)) {
+        throw new Error(
+          `AGY_EFFORT (${agyEffort}) conflicts with effort-suffixed SOURCE_MODEL_MAP[${sourceId}] (${model}); omit AGY_EFFORT or use an unsuffixed base model`,
+        );
+      }
+    }
   }
 
   return {
@@ -124,12 +164,13 @@ export function loadConfig(
     webDistDir: path.resolve(repoRoot, "./apps/web/dist"),
     logRetentionDays: parseIntEnv(env.LOG_RETENTION_DAYS, 30),
     sessionTtlDays: parseIntEnv(env.SESSION_TTL_DAYS, 7),
-    maxSessionsPerUser: parseIntEnv(env.MAX_SESSIONS_PER_USER, 5),
+    maxSessionsPerUser: parseNonNegativeIntEnv(env.MAX_SESSIONS_PER_USER, 0),
     localApiKey,
     tunnelApiKey: env.TUNNEL_API_KEY || undefined,
     cfAccessTeamDomain: env.CF_ACCESS_TEAM_DOMAIN || undefined,
     cfAccessAud: env.CF_ACCESS_AUD || undefined,
     sourceMap: parseSourceMap(env.SOURCE_MAP),
+    sourceModelMap,
     agyBinaryPath: env.AGY_BINARY_PATH || undefined,
     agyDefaultModel,
     agyAllowedModels,

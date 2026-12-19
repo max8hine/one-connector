@@ -72,7 +72,7 @@ apps/web                       Vite + React live monitoring dashboard (served on
 
 ### Turn Lifecycle & Reconnect Sync
 
-Accepted turns run decoupled from the client HTTP/SSE socket so transient mobile or tunnel drops never lose an answer, while each attributed user (`X-End-User-Id` / hashed `X-End-User-Ip`) is capped at `MAX_SESSIONS_PER_USER` sessions (default `5`, deleting both SQLite rows and `agy`'s on-disk conversation cache):
+Accepted turns run decoupled from the client HTTP/SSE socket so transient mobile or tunnel drops never lose an answer, and optional per-user capping (`MAX_SESSIONS_PER_USER`, default `0` = unlimited) or TTL expiry (`SESSION_TTL_DAYS`) cleans both SQLite rows and `agy`'s on-disk conversation cache:
 
 ```mermaid
 sequenceDiagram
@@ -85,7 +85,7 @@ sequenceDiagram
 
     Client->>API: POST /v1/chat/stream (prompt, sessionId?)
     API->>DB: resolveOrCreateSession (stores actor_key)
-    API->>DB: evictExcessUserSessions (cap = MAX_SESSIONS_PER_USER, skip active)
+    API->>DB: evictExcessUserSessions (if MAX_SESSIONS_PER_USER > 0, skip active)
     API-->>Agy: (async, ID-scoped) agy conversations clean --yes <evicted_ids>
     API->>DB: insertSessionTurn (status = 'running', assistant_response = NULL)
     API->>JM: tryAcquire (AbortController + liveTurn buffer)
@@ -192,13 +192,13 @@ Configure these server-side environment variables / secrets in the client app:
 
 Send these headers on every call (`POST`, `GET`, and `DELETE`):
 
-| Header             | Required    | Purpose                                                                                                  |
-| ------------------ | ----------- | -------------------------------------------------------------------------------------------------------- |
-| `Content-Type`     | On `POST`   | `application/json`                                                                                       |
-| `X-Request-Id`     | Recommended | Per-request UUID (≤ 128 chars) for end-to-end log tracing                                                |
-| `X-Source-Feature` | Recommended | Short feature tag (≤ 64 chars, e.g. `chat-widget`) recorded in logs                                      |
-| `X-End-User-Id`    | Recommended | Authenticated end-user ID for per-user rate limits (`20`/hr) and session cap (`MAX_SESSIONS_PER_USER=5`) |
-| `X-End-User-Ip`    | Recommended | Visitor IP (e.g. from `CF-Connecting-IP`); HMAC-SHA256 hashed server-side, never stored raw              |
+| Header             | Required    | Purpose                                                                                                                                  |
+| ------------------ | ----------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| `Content-Type`     | On `POST`   | `application/json`                                                                                                                       |
+| `X-Request-Id`     | Recommended | Per-request UUID (≤ 128 chars) for end-to-end log tracing                                                                                |
+| `X-Source-Feature` | Recommended | Short feature tag (≤ 64 chars, e.g. `chat-widget`) recorded in logs                                                                      |
+| `X-End-User-Id`    | Recommended | Authenticated end-user ID for per-user rate limits (`20`/hr) and optional session cap (`MAX_SESSIONS_PER_USER`, default `0` = unlimited) |
+| `X-End-User-Ip`    | Recommended | Visitor IP (e.g. from `CF-Connecting-IP`); HMAC-SHA256 hashed server-side, never stored raw                                              |
 
 **Scope invariant:** Sessions are bound to `(source_id, actor_key, provider)`. Forward the **same** auth and actor headers (`X-End-User-Id` / `X-End-User-Ip`) across `POST`, `GET`, and `DELETE` for a given user, or `OneConnector` returns `403`.
 

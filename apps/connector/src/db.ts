@@ -392,13 +392,14 @@ export class ConnectorDatabase {
     readonly excludeSessionIds?: readonly string[];
   }): EvictedSessionRef[] {
     if (
+      input.maxSessions <= 0 ||
       !input.actorKey ||
       (!input.actorKey.startsWith("user:") && !input.actorKey.startsWith("ip:"))
     ) {
       return [];
     }
 
-    const cap = Math.max(1, input.maxSessions);
+    const cap = input.maxSessions;
     const excludeSet = new Set(input.excludeSessionIds ?? []);
 
     const rows = this.#db

@@ -229,7 +229,7 @@ export const antigravityProviderDriver: ProviderDriver<AntigravityDriverConfig> 
         wrappedPrompt: input.wrappedPrompt,
         timeoutMs: input.timeoutMs,
         settingsPath: input.settingsPath,
-        model: resolvedModel,
+        model: input.model ?? resolvedModel,
         effort: config.effort,
         providerConversationId: input.providerConversationId,
         extraArgs: config.extraArgs,

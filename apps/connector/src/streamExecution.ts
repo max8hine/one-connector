@@ -275,7 +275,7 @@ export async function handleChatStreamRequest(
     throw error;
   }
 
-  if (!req.sessionId) {
+  if (!req.sessionId && deps.config.maxSessionsPerUser > 0) {
     const evicted = deps.db.evictExcessUserSessions({
       sourceId: source.sourceId,
       actorKey,
@@ -393,11 +393,19 @@ export async function handleChatStreamRequest(
 
       jobHandle.markRunning();
 
+      const sourceModel =
+        instance.driverKind === "antigravity" &&
+        deps.config.sourceModelMap &&
+        Object.hasOwn(deps.config.sourceModelMap, source.sourceId)
+          ? deps.config.sourceModelMap[source.sourceId]
+          : undefined;
+
       for await (const event of instance.streamTurn({
         wrappedPrompt,
         profileDir: profile.dir,
         settingsPath: profile.settingsPath,
         providerConversationId: session.providerConversationId ?? undefined,
+        ...(sourceModel ? { model: sourceModel } : {}),
         timeoutMs: deps.config.defaultTurnTimeoutMs,
         maxOutputChars: deps.config.maxOutputChars,
         signal: jobHandle.signal,

@@ -13,6 +13,7 @@ export interface ProviderTurnInput {
   readonly profileDir: string;
   readonly settingsPath?: string;
   readonly providerConversationId?: string;
+  readonly model?: string;
   readonly timeoutMs: number;
   readonly maxOutputChars: number;
   readonly signal: AbortSignal;

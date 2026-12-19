@@ -124,6 +124,46 @@ describe("antigravityProviderDriver (mocked agy binary)", () => {
     }
   });
 
+  it("allows per-turn model override over instance defaultModel", async () => {
+    const capturedDir = fs.mkdtempSync(path.join(os.tmpdir(), "oc-model-override-"));
+    const argsPath = path.join(capturedDir, "argv.json");
+    const { dir, binPath } = createFakeBinary(`
+      const fs = require("node:fs");
+      fs.writeFileSync(${JSON.stringify(argsPath)}, JSON.stringify(process.argv.slice(2)));
+      process.stdout.write(JSON.stringify({ type: "result", status: "SUCCESS" }) + "\\n");
+    `);
+
+    try {
+      const instance = antigravityProviderDriver.create({
+        instanceId: "antigravity",
+        timeoutMs: 10_000,
+        defaultModel: "gemini-helium-low",
+        config: { binaryPath: binPath, defaultModel: "gemini-helium-low", extraArgs: [] },
+      });
+
+      const events = [];
+      for await (const ev of instance.streamTurn({
+        wrappedPrompt: "Hello",
+        profileDir: dir,
+        model: "gemini-helium-medium",
+        timeoutMs: 10_000,
+        maxOutputChars: 10_000,
+        signal: new AbortController().signal,
+      })) {
+        events.push(ev);
+      }
+
+      const argv = JSON.parse(fs.readFileSync(argsPath, "utf8")) as string[];
+      const modelIdx = argv.indexOf("--model");
+      expect(modelIdx).toBeGreaterThanOrEqual(0);
+      expect(argv[modelIdx + 1]).toBe("gemini-helium-medium");
+      expect(events.at(-1)?.type).toBe("done");
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+      fs.rmSync(capturedDir, { recursive: true, force: true });
+    }
+  });
+
   it("reports non-zero exit codes with stderr tail", async () => {
     const { dir, binPath } = createFakeBinary(`
       process.stderr.write("Quota exceeded for account\\n");

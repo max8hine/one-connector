@@ -675,7 +675,8 @@ describe("apps/connector integration", () => {
     expect(validCfg.agyAllowedModels).toEqual(["gemini-4-hydrogen-low"]);
     expect(validCfg.maxSessionsPerUser).toBe(8);
     expect(validCfg.agyHome).toBe(path.resolve(import.meta.dirname, "../../..", "data/agy-home"));
-    expect(loadConfig({}).maxSessionsPerUser).toBe(5);
+    expect(loadConfig({}).maxSessionsPerUser).toBe(0);
+    expect(loadConfig({ MAX_SESSIONS_PER_USER: "0" }).maxSessionsPerUser).toBe(0);
 
     expect(() =>
       loadConfig({
@@ -695,6 +696,32 @@ describe("apps/connector integration", () => {
       AGY_EFFORT: "low",
     });
     expect(baseEffortCfg.agyEffort).toBe("low");
+
+    const sourceModelCfg = loadConfig({
+      AGY_DEFAULT_MODEL: "gemini-helium-low",
+      AGY_ALLOWED_MODELS: "gemini-helium-low,gemini-helium-medium",
+      SOURCE_MODEL_MAP: JSON.stringify({ "needsafriend-prod": "gemini-helium-medium" }),
+    });
+    expect(sourceModelCfg.agyAllowedModels).toEqual(["gemini-helium-low", "gemini-helium-medium"]);
+    expect(sourceModelCfg.sourceModelMap).toEqual({
+      "needsafriend-prod": "gemini-helium-medium",
+    });
+
+    expect(() =>
+      loadConfig({
+        AGY_DEFAULT_MODEL: "gemini-helium-low",
+        AGY_ALLOWED_MODELS: "gemini-helium-low,gemini-helium-medium",
+        SOURCE_MODEL_MAP: JSON.stringify({ "needsafriend-prod": "gemini-helium-high" }),
+      }),
+    ).toThrow(/SOURCE_MODEL_MAP\[needsafriend-prod\]/);
+
+    expect(() =>
+      loadConfig({
+        AGY_DEFAULT_MODEL: "gemini-4-hydrogen",
+        AGY_EFFORT: "low",
+        SOURCE_MODEL_MAP: JSON.stringify({ "needsafriend-prod": "gemini-helium-medium" }),
+      }),
+    ).toThrow(/SOURCE_MODEL_MAP\[needsafriend-prod\]/);
   });
 
   it("finishes detached turns after client disconnect and serves live + completed answers via GET /v1/sessions/:sessionId", async () => {
@@ -908,6 +935,38 @@ describe("apps/connector integration", () => {
     });
     expect(sharedFirst.status).toBe(200);
 
+    // When maxSessionsPerUser is 0 (default unlimited), creating 6+ sessions never evicts old ones.
+    const unlimitedFx = setupFixture({
+      maxSessionsPerUser: 0,
+      maxConcurrentJobs: 4,
+      chunkDelayMs: 0,
+    });
+    cleanups.push(unlimitedFx.cleanup);
+    const unlimitedSessions: string[] = [];
+    for (let i = 0; i < 6; i++) {
+      const r = await unlimitedFx.tunnelApp.request("/v1/chat/stream", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Cf-Access-Jwt-Assertion": "valid-jwt",
+          "X-End-User-Id": "unlimited-user",
+        },
+        body: JSON.stringify({ provider: "mock", userPrompt: `Unlimited prompt ${i}` }),
+      });
+      expect(r.status).toBe(200);
+      const events = (await r.text())
+        .split("\n")
+        .filter((l) => l.startsWith("data:"))
+        .map((l) => JSON.parse(l.slice(5).trim()) as { type: string; sessionId?: string });
+      unlimitedSessions.push(events.find((e) => e.type === "meta")!.sessionId!);
+    }
+    const oldestUnlimited = await unlimitedFx.tunnelApp.request(
+      `/v1/sessions/${unlimitedSessions[0]}`,
+      { headers: { "Cf-Access-Jwt-Assertion": "valid-jwt", "X-End-User-Id": "unlimited-user" } },
+    );
+    expect(oldestUnlimited.status).toBe(200);
+    expect(unlimitedFx.deletedConversations).toHaveLength(0);
+
     // Cross-user DELETE returns 403; owner DELETE deletes SQLite + provider cache.
     const targetSession = userASessions[5]!;
     const crossDelete = await fx.tunnelApp.request(`/v1/sessions/${targetSession}`, {
@@ -980,5 +1039,133 @@ describe("apps/connector integration", () => {
       headers: { "Cf-Access-Jwt-Assertion": "valid-jwt", "X-End-User-Id": "busy-user" },
     });
     expect(s1Get.status).toBe(200);
+  });
+
+  it("pins model per authenticated sourceId via SOURCE_MODEL_MAP for antigravity instances", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "oc-source-model-test-"));
+    const profilesDir = path.join(tmpDir, "profiles");
+    fs.mkdirSync(profilesDir, { recursive: true });
+    fs.writeFileSync(path.join(profilesDir, "AGENTS.md"), "# Test profile");
+
+    const seenModels: Array<string | undefined> = [];
+    const config: ConnectorConfig = {
+      tunnelPort: 4310,
+      adminPort: 4311,
+      maxConcurrentJobs: 2,
+      defaultTurnTimeoutMs: 10_000,
+      maxOutputChars: 10_000,
+      dbPath: ":memory:",
+      profilesDir,
+      webDistDir: path.join(tmpDir, "web-dist"),
+      logRetentionDays: 30,
+      sessionTtlDays: 7,
+      maxSessionsPerUser: 5,
+      localApiKey: "test-local-key",
+      sourceMap: {
+        "svc-thelight.access": "thelight-prod",
+        "svc-needsafriend.access": "needsafriend-prod",
+      },
+      sourceModelMap: {
+        "needsafriend-prod": "gemini-helium-medium",
+      },
+      agyDefaultModel: "gemini-helium-low",
+      agyAllowedModels: ["gemini-helium-low", "gemini-helium-medium"],
+      enableMockProvider: false,
+    };
+
+    const db = new ConnectorDatabase(config.dbPath);
+    const registry = new ProviderRegistry();
+    const capabilities = {
+      streaming: true,
+      sessionResume: true,
+      systemPromptFlag: false,
+      compaction: false,
+    };
+    registry.registerDriver({
+      driverKind: "antigravity",
+      configSchema: mockProviderDriver.configSchema,
+      defaultConfig: () => ({ chunkDelayMs: 0 }),
+      create: ({ instanceId }) => ({
+        instanceId,
+        driverKind: "antigravity",
+        capabilities,
+        passiveCheck: async () => ({
+          instanceId,
+          driverKind: "antigravity",
+          status: "ready",
+          capabilities,
+          checkedAt: new Date().toISOString(),
+        }),
+        activeProbe: async () => ({
+          instanceId,
+          driverKind: "antigravity",
+          status: "ready",
+          capabilities,
+          checkedAt: new Date().toISOString(),
+        }),
+        async *streamTurn(input) {
+          seenModels.push(input.model);
+          yield { type: "delta", text: "ok" };
+          yield { type: "done" };
+        },
+      }),
+    });
+    registry.registerInstance({
+      instanceId: "antigravity",
+      driverKind: "antigravity",
+      timeoutMs: 10_000,
+      config: { chunkDelayMs: 0 },
+    });
+
+    const jobManager = new JobManager({ maxConcurrentJobs: 2 });
+    const securityGuard = new SecurityGuard({ db, jobManager });
+    const auth = new AuthService({
+      localApiKey: config.localApiKey,
+      sourceMap: config.sourceMap,
+      verifyAccessJwt: async (token) => {
+        if (token === "jwt-needsafriend") return { common_name: "svc-needsafriend.access" };
+        if (token === "jwt-thelight") return { common_name: "svc-thelight.access" };
+        throw new Error("Invalid JWT");
+      },
+    });
+    const tunnelApp = createTunnelApp({
+      config,
+      db,
+      registry,
+      jobManager,
+      auth,
+      securityGuard,
+      startedAtMs: Date.now(),
+    });
+    cleanups.push(() => {
+      db.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    });
+
+    const nafRes = await tunnelApp.request("/v1/chat/stream", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Cf-Access-Jwt-Assertion": "jwt-needsafriend",
+        "X-End-User-Id": "u1",
+      },
+      body: JSON.stringify({ provider: "antigravity", userPrompt: "Hi" }),
+    });
+    expect(nafRes.status).toBe(200);
+    await nafRes.text();
+
+    const tlRes = await tunnelApp.request("/v1/chat/stream", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Cf-Access-Jwt-Assertion": "jwt-thelight",
+        "X-End-User-Id": "u1",
+      },
+      body: JSON.stringify({ provider: "antigravity", userPrompt: "Hi" }),
+    });
+    expect(tlRes.status).toBe(200);
+    await tlRes.text();
+
+    expect(seenModels).toEqual(["gemini-helium-medium", undefined]);
   });
 });
