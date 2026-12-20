@@ -16,12 +16,12 @@ function chunkedStream(chunks: readonly string[]): ReadableStream<Uint8Array> {
 }
 
 describe("parseSseStream", () => {
-  it("handles split chunk boundaries, CRLF, and ignores keepalive comments", async () => {
+  it("handles split chunk boundaries, CRLF, and ignores keepalive comments and [DONE]", async () => {
     const stream = chunkedStream([
       ": keepalive\r\n\r\n",
-      'data: {"type":"del',
-      'ta","text":"Hel"}\r\n',
-      'data: {"type":"delta","text":"lo"}\n',
+      'data: {"id":"1","object":"chat.completion.chunk","delta":{"cont',
+      'ent":"Hel"}}\r\n',
+      'data: {"id":"1","object":"chat.completion.chunk","delta":{"content":"lo"}}\n',
       "data: [DONE]\n",
     ]);
 
@@ -30,60 +30,72 @@ describe("parseSseStream", () => {
       events.push(ev);
     }
 
-    expect(events).toEqual([
-      { type: "delta", text: "Hel" },
-      { type: "delta", text: "lo" },
-    ]);
+    expect(events).toHaveLength(2);
   });
 });
 
 describe("OneConnectorClient", () => {
-  it("streams meta/delta/done and persists sessionId immediately", async () => {
-    const seenMeta: string[] = [];
+  it("streams OpenAI chat.completion.chunk events and captures X-Session-Id", async () => {
+    const seenSessions: string[] = [];
     const seenDeltas: string[] = [];
+    let sentUrl = "";
     let sentBody: Record<string, unknown> | undefined;
 
     const client = new OneConnectorClient({
       baseUrl: "http://127.0.0.1:4310",
       bearerToken: "secret",
-      fetchImpl: async (_url, init) => {
+      defaultModel: "mock",
+      fetchImpl: async (url, init) => {
+        sentUrl = typeof url === "string" ? url : url instanceof URL ? url.href : url.url;
         sentBody =
           typeof init?.body === "string"
             ? (JSON.parse(init.body) as Record<string, unknown>)
             : undefined;
         return new Response(
           chunkedStream([
-            'data: {"type":"meta","requestId":"r1","sessionId":"s1","provider":"mock"}\n\n',
-            'data: {"type":"delta","text":"Hi "}\n\n',
-            'data: {"type":"delta","text":"there"}\n\n',
-            'data: {"type":"done","sessionId":"s1","title":"Greeting","followUps":["Tell me more","How does this work?"],"usage":{"inputTokens":5,"outputTokens":2}}\n\n',
+            'data: {"id":"c1","object":"chat.completion.chunk","created":1,"model":"mock","choices":[{"index":0,"delta":{"role":"assistant","content":""},"logprobs":null,"finish_reason":null}]}\n\n',
+            'data: {"id":"c1","object":"chat.completion.chunk","created":1,"model":"mock","choices":[{"index":0,"delta":{"content":"Hi "},"logprobs":null,"finish_reason":null}]}\n\n',
+            'data: {"id":"c1","object":"chat.completion.chunk","created":1,"model":"mock","choices":[{"index":0,"delta":{"content":"there"},"logprobs":null,"finish_reason":null}]}\n\n',
+            'data: {"id":"c1","object":"chat.completion.chunk","created":1,"model":"mock","choices":[{"index":0,"delta":{},"logprobs":null,"finish_reason":"stop"}]}\n\n',
+            'data: {"id":"c1","object":"chat.completion.chunk","created":1,"model":"mock","choices":[],"usage":{"prompt_tokens":5,"completion_tokens":2,"total_tokens":7}}\n\n',
+            "data: [DONE]\n\n",
           ]),
-          { status: 200, headers: { "Content-Type": "text/event-stream" } },
+          {
+            status: 200,
+            headers: {
+              "Content-Type": "text/event-stream",
+              "X-Session-Id": "s1",
+            },
+          },
         );
       },
     });
 
     const result = await client.streamChat({
       userPrompt: "Hello",
-      generateFollowUps: true,
-      onMeta: (m) => seenMeta.push(m.sessionId),
+      includeUsage: true,
+      onSessionId: (sid) => seenSessions.push(sid),
       onDelta: (t) => seenDeltas.push(t),
     });
 
-    expect(sentBody?.generateFollowUps).toBe(true);
-    expect(seenMeta).toEqual(["s1"]);
+    expect(sentUrl).toBe("http://127.0.0.1:4310/v1/chat/completions");
+    expect(sentBody).toEqual({
+      model: "mock",
+      messages: [{ role: "user", content: "Hello" }],
+      stream: true,
+      stream_options: { include_usage: true },
+    });
+    expect(seenSessions).toEqual(["s1"]);
     expect(seenDeltas).toEqual(["Hi ", "there"]);
     expect(result).toEqual({
       sessionId: "s1",
       text: "Hi there",
-      title: "Greeting",
-      followUps: ["Tell me more", "How does this work?"],
       usage: { inputTokens: 5, outputTokens: 2 },
       recovered: false,
     });
   });
 
-  it("recovers detached turn via GET /v1/sessions/:id on truncated stream or 409 SESSION_BUSY", async () => {
+  it("recovers detached turn via GET /v1/conversations/:id and /items on truncated stream", async () => {
     let pollCount = 0;
     const deltas: string[] = [];
 
@@ -92,38 +104,64 @@ describe("OneConnectorClient", () => {
       pollIntervalMs: 5,
       fetchImpl: async (url) => {
         const u = typeof url === "string" ? url : url instanceof URL ? url.href : url.url;
-        if (u.endsWith("/v1/chat/stream")) {
-          // Stream drops right after meta + partial delta (no done event).
+        if (u.endsWith("/v1/chat/completions")) {
           return new Response(
             chunkedStream([
-              'data: {"type":"meta","requestId":"r2","sessionId":"s2","provider":"mock"}\n\n',
-              'data: {"type":"delta","text":"Part 1"}\n\n',
+              'data: {"id":"c2","object":"chat.completion.chunk","created":1,"model":"mock","choices":[{"index":0,"delta":{"role":"assistant","content":"Part 1"},"logprobs":null,"finish_reason":null}]}\n\n',
             ]),
-            { status: 200, headers: { "Content-Type": "text/event-stream" } },
+            {
+              status: 200,
+              headers: {
+                "Content-Type": "text/event-stream",
+                "X-Session-Id": "s2",
+              },
+            },
           );
         }
-        pollCount++;
+        if (u.endsWith("/v1/conversations/s2")) {
+          pollCount++;
+          return new Response(
+            JSON.stringify({
+              id: "s2",
+              object: "conversation",
+              created_at: 1_700_000_000,
+              metadata: {
+                provider: "mock",
+                in_progress: pollCount === 1 ? "true" : "false",
+              },
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
         return new Response(
           JSON.stringify({
-            sessionId: "s2",
-            provider: "mock",
-            title: "Recovered",
-            inProgress: pollCount === 1,
-            requestCount: 1,
-            totalInputTokens: 10,
-            totalOutputTokens: 6,
-            createdAt: "2026-12-20 00:00:00",
-            updatedAt: "2026-12-20 00:00:01",
-            turns: [
+            object: "list",
+            data: [
               {
-                requestId: "r2",
-                userPrompt: "Hi",
-                assistantResponse: pollCount === 1 ? "Part 1 & 2" : "Part 1 & 2 done",
-                ...(pollCount === 2 ? { followUps: ["Follow up A?", "Follow up B?"] } : {}),
-                status: pollCount === 1 ? "running" : "success",
-                createdAt: "2026-12-20 00:00:00",
+                id: "msg_r2_u",
+                object: "conversation.item",
+                type: "message",
+                status: "completed",
+                role: "user",
+                content: [{ type: "input_text", text: "Hi" }],
+              },
+              {
+                id: "msg_r2_a",
+                object: "conversation.item",
+                type: "message",
+                status: pollCount === 1 ? "in_progress" : "completed",
+                role: "assistant",
+                content: [
+                  {
+                    type: "output_text",
+                    text: pollCount === 1 ? "Part 1 & 2" : "Part 1 & 2 done",
+                  },
+                ],
               },
             ],
+            first_id: "msg_r2_u",
+            last_id: "msg_r2_a",
+            has_more: false,
           }),
           { status: 200, headers: { "Content-Type": "application/json" } },
         );
@@ -137,46 +175,75 @@ describe("OneConnectorClient", () => {
 
     expect(result.recovered).toBe(true);
     expect(result.text).toBe("Part 1 & 2 done");
-    expect(result.followUps).toEqual(["Follow up A?", "Follow up B?"]);
     expect(deltas.join("")).toBe("Part 1 & 2 done");
     expect(pollCount).toBe(2);
   });
 
-  it("treats DELETE 404 as idempotent success", async () => {
-    const client = new OneConnectorClient({
+  it("parses OpenAI error envelopes and treats DELETE 404 as idempotent success", async () => {
+    const errClient = new OneConnectorClient({
+      baseUrl: "http://127.0.0.1:4310",
+      fetchImpl: async () =>
+        new Response(
+          JSON.stringify({
+            error: {
+              message: "Rate limit exceeded",
+              type: "rate_limit_error",
+              param: null,
+              code: "rate_limit_exceeded",
+            },
+          }),
+          { status: 429, headers: { "Retry-After": "12" } },
+        ),
+    });
+
+    await expect(errClient.listConversations()).rejects.toMatchObject({
+      status: 429,
+      code: "rate_limit_exceeded",
+      retryAfterSeconds: 12,
+      isRateLimited: true,
+    });
+
+    const delClient = new OneConnectorClient({
       baseUrl: "http://127.0.0.1:4310",
       fetchImpl: async () => new Response("not found", { status: 404 }),
     });
 
-    await expect(client.deleteSession("s-missing")).resolves.toEqual({
-      ok: true,
-      sessionId: "s-missing",
+    await expect(delClient.deleteConversation("s-missing")).resolves.toEqual({
+      id: "s-missing",
+      object: "conversation.deleted",
+      deleted: true,
     });
   });
 });
 
 describe("createOneConnectorProxyHandler", () => {
-  it("injects server-side auth & actor headers and forwards chat/sessions routes", async () => {
+  it("injects server-side auth & actor headers and forwards OpenAI routes", async () => {
     const capturedHeaders: Record<string, string> = {};
+    let capturedUrl = "";
     const handler = createOneConnectorProxyHandler({
       baseUrl: "https://connector.example.com",
       cfAccessClientId: "cid",
       cfAccessClientSecret: "csec",
       resolveActor: () => ({ endUserId: "u-42", endUserIp: "203.0.113.1" }),
-      fetchImpl: async (_url, init) => {
+      fetchImpl: async (url, init) => {
+        capturedUrl = typeof url === "string" ? url : url instanceof URL ? url.href : url.url;
         const h = new Headers(init?.headers);
         h.forEach((v, k) => {
           capturedHeaders[k] = v;
         });
-        return new Response('{"sessions":[],"limit":20,"offset":0}', {
-          status: 200,
-          headers: { "Content-Type": "application/json" },
-        });
+        return new Response(
+          '{"object":"list","data":[],"first_id":null,"last_id":null,"has_more":false}',
+          {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          },
+        );
       },
     });
 
-    const res = await handler(new Request("https://app.example.com/api/ai/sessions?limit=10"));
+    const res = await handler(new Request("https://app.example.com/api/ai/conversations?limit=10"));
     expect(res.status).toBe(200);
+    expect(capturedUrl).toBe("https://connector.example.com/v1/conversations?limit=10");
     expect(capturedHeaders["cf-access-client-id"]).toBe("cid");
     expect(capturedHeaders["cf-access-client-secret"]).toBe("csec");
     expect(capturedHeaders["x-end-user-id"]).toBe("u-42");

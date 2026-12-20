@@ -1072,11 +1072,15 @@ export function App() {
                 <div className="p-10 text-center text-xs text-zinc-500">
                   No matching logs yet. Requests hitting{" "}
                   <code className="rounded bg-zinc-100 px-1 py-0.5 text-zinc-700">
-                    /v1/chat/stream
+                    /v1/chat/completions
                   </code>
                   ,{" "}
                   <code className="rounded bg-zinc-100 px-1 py-0.5 text-zinc-700">
-                    /v1/chat/completions
+                    /v1/images/generations
+                  </code>
+                  ,{" "}
+                  <code className="rounded bg-zinc-100 px-1 py-0.5 text-zinc-700">
+                    /v1/audio/speech
                   </code>
                   , or{" "}
                   <code className="rounded bg-zinc-100 px-1 py-0.5 text-zinc-700">Playground</code>{" "}

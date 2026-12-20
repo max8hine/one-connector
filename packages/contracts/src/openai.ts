@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { MAX_USER_PROMPT_CHARS } from "./identifiers.ts";
 
 export const OpenAIContentPartSchema = z.object({
   type: z.literal("text"),
@@ -140,3 +141,103 @@ export const OpenAIErrorBodySchema = z.object({
 });
 
 export type OpenAIErrorBody = z.infer<typeof OpenAIErrorBodySchema>;
+
+export const OpenAIImageGenerationRequestSchema = z.object({
+  prompt: z
+    .string()
+    .trim()
+    .min(1, "prompt must not be empty")
+    .max(MAX_USER_PROMPT_CHARS, `prompt must be at most ${MAX_USER_PROMPT_CHARS} characters`),
+  model: z.string().trim().min(1, "model must not be empty").max(128).optional(),
+  n: z.number().int().min(1).optional(),
+  size: z.string().trim().min(1).max(32).optional(),
+  response_format: z.enum(["url", "b64_json"]).optional(),
+  output_format: z.enum(["png", "jpeg", "webp"]).optional(),
+  user: z.string().trim().max(128).optional(),
+});
+
+export type OpenAIImageGenerationRequest = z.infer<typeof OpenAIImageGenerationRequestSchema>;
+
+export const OpenAIImageDataSchema = z.object({
+  b64_json: z.string().min(1),
+  revised_prompt: z.string().optional(),
+});
+
+export type OpenAIImageData = z.infer<typeof OpenAIImageDataSchema>;
+
+export const OpenAIImageGenerationResponseSchema = z.object({
+  created: z.number().int().nonnegative(),
+  data: z.array(OpenAIImageDataSchema).min(1),
+});
+
+export type OpenAIImageGenerationResponse = z.infer<typeof OpenAIImageGenerationResponseSchema>;
+
+export const OpenAIConversationCreateRequestSchema = z.object({
+  metadata: z.record(z.string().max(64), z.string().max(512)).optional(),
+  model: z.string().trim().min(1).max(128).optional(),
+});
+
+export type OpenAIConversationCreateRequest = z.infer<typeof OpenAIConversationCreateRequestSchema>;
+
+export const OpenAIConversationSchema = z.object({
+  id: z.string().min(1),
+  object: z.literal("conversation"),
+  created_at: z.number().int().nonnegative(),
+  metadata: z.record(z.string(), z.string()),
+});
+
+export type OpenAIConversation = z.infer<typeof OpenAIConversationSchema>;
+
+export const OpenAIConversationDeletedSchema = z.object({
+  id: z.string().min(1),
+  object: z.literal("conversation.deleted"),
+  deleted: z.literal(true),
+});
+
+export type OpenAIConversationDeleted = z.infer<typeof OpenAIConversationDeletedSchema>;
+
+export const OpenAIConversationItemContentSchema = z.object({
+  type: z.enum(["input_text", "output_text"]),
+  text: z.string(),
+});
+
+export type OpenAIConversationItemContent = z.infer<typeof OpenAIConversationItemContentSchema>;
+
+export const OpenAIConversationItemStatusSchema = z.enum([
+  "in_progress",
+  "completed",
+  "incomplete",
+]);
+
+export type OpenAIConversationItemStatus = z.infer<typeof OpenAIConversationItemStatusSchema>;
+
+export const OpenAIConversationItemSchema = z.object({
+  id: z.string().min(1),
+  object: z.literal("conversation.item"),
+  type: z.literal("message"),
+  status: OpenAIConversationItemStatusSchema,
+  role: z.enum(["user", "assistant"]),
+  content: z.array(OpenAIConversationItemContentSchema).min(1),
+});
+
+export type OpenAIConversationItem = z.infer<typeof OpenAIConversationItemSchema>;
+
+export const OpenAIConversationItemListSchema = z.object({
+  object: z.literal("list"),
+  data: z.array(OpenAIConversationItemSchema),
+  first_id: z.string().nullable(),
+  last_id: z.string().nullable(),
+  has_more: z.boolean(),
+});
+
+export type OpenAIConversationItemList = z.infer<typeof OpenAIConversationItemListSchema>;
+
+export const OpenAIConversationListSchema = z.object({
+  object: z.literal("list"),
+  data: z.array(OpenAIConversationSchema),
+  first_id: z.string().nullable(),
+  last_id: z.string().nullable(),
+  has_more: z.boolean(),
+});
+
+export type OpenAIConversationList = z.infer<typeof OpenAIConversationListSchema>;

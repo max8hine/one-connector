@@ -28,7 +28,18 @@ async function toConnectorError(res) {
     if (text) {
         try {
             const json = JSON.parse(text);
-            return new OneConnectorError(json.message ?? json.error ?? `OneConnector error (${res.status})`, {
+            if (json.error && typeof json.error === "object") {
+                return new OneConnectorError(json.error.message || `OneConnector error (${res.status})`, {
+                    status: res.status,
+                    code: json.error.code ?? undefined,
+                    type: json.error.type,
+                    param: json.error.param,
+                    retryAfterSeconds,
+                });
+            }
+            return new OneConnectorError(json.message ??
+                (typeof json.error === "string" ? json.error : undefined) ??
+                `OneConnector error (${res.status})`, {
                 status: res.status,
                 code: json.code,
                 retryAfterSeconds,
@@ -43,12 +54,17 @@ async function toConnectorError(res) {
         retryAfterSeconds,
     });
 }
+function extractItemText(item) {
+    if (!item)
+        return "";
+    return item.content.map((part) => part.text).join("");
+}
 export class OneConnectorClient {
     #baseUrl;
     #bearerToken;
     #cfAccessClientId;
     #cfAccessClientSecret;
-    #defaultProvider;
+    #defaultModel;
     #sourceFeature;
     #fetchImpl;
     #pollIntervalMs;
@@ -58,7 +74,7 @@ export class OneConnectorClient {
         this.#bearerToken = options.bearerToken;
         this.#cfAccessClientId = options.cfAccessClientId;
         this.#cfAccessClientSecret = options.cfAccessClientSecret;
-        this.#defaultProvider = options.defaultProvider ?? "antigravity";
+        this.#defaultModel = options.defaultModel ?? "antigravity";
         this.#sourceFeature = options.sourceFeature;
         this.#fetchImpl = options.fetchImpl ?? fetch;
         this.#pollIntervalMs = options.pollIntervalMs ?? 1_500;
@@ -98,14 +114,29 @@ export class OneConnectorClient {
         }
         return (await res.json());
     }
-    async listSessions(params) {
+    async createConversation(params) {
+        const res = await this.#fetchImpl(`${this.#baseUrl}/v1/conversations`, {
+            method: "POST",
+            headers: this.#buildHeaders(params, true),
+            signal: params?.signal,
+            body: JSON.stringify({
+                ...(params?.model ? { model: params.model } : {}),
+                ...(params?.metadata ? { metadata: params.metadata } : {}),
+            }),
+        });
+        if (!res.ok) {
+            throw await toConnectorError(res);
+        }
+        return (await res.json());
+    }
+    async listConversations(params) {
         const qs = new URLSearchParams();
         if (params?.limit !== undefined)
             qs.set("limit", String(params.limit));
         if (params?.offset !== undefined)
             qs.set("offset", String(params.offset));
         const query = qs.toString() ? `?${qs.toString()}` : "";
-        const res = await this.#fetchImpl(`${this.#baseUrl}/v1/sessions${query}`, {
+        const res = await this.#fetchImpl(`${this.#baseUrl}/v1/conversations${query}`, {
             headers: this.#buildHeaders(params),
             signal: params?.signal,
         });
@@ -114,8 +145,8 @@ export class OneConnectorClient {
         }
         return (await res.json());
     }
-    async getSession(sessionId, actor) {
-        const res = await this.#fetchImpl(`${this.#baseUrl}/v1/sessions/${encodeURIComponent(sessionId)}`, {
+    async getConversation(conversationId, actor) {
+        const res = await this.#fetchImpl(`${this.#baseUrl}/v1/conversations/${encodeURIComponent(conversationId)}`, {
             headers: this.#buildHeaders(actor),
             signal: actor?.signal,
         });
@@ -124,14 +155,30 @@ export class OneConnectorClient {
         }
         return (await res.json());
     }
-    async deleteSession(sessionId, actor) {
-        const res = await this.#fetchImpl(`${this.#baseUrl}/v1/sessions/${encodeURIComponent(sessionId)}`, {
+    async listConversationItems(conversationId, params) {
+        const qs = new URLSearchParams();
+        if (params?.order)
+            qs.set("order", params.order);
+        if (params?.limit !== undefined)
+            qs.set("limit", String(params.limit));
+        const query = qs.toString() ? `?${qs.toString()}` : "";
+        const res = await this.#fetchImpl(`${this.#baseUrl}/v1/conversations/${encodeURIComponent(conversationId)}/items${query}`, {
+            headers: this.#buildHeaders(params),
+            signal: params?.signal,
+        });
+        if (!res.ok) {
+            throw await toConnectorError(res);
+        }
+        return (await res.json());
+    }
+    async deleteConversation(conversationId, actor) {
+        const res = await this.#fetchImpl(`${this.#baseUrl}/v1/conversations/${encodeURIComponent(conversationId)}`, {
             method: "DELETE",
             headers: this.#buildHeaders(actor),
             signal: actor?.signal,
         });
         if (res.status === 404) {
-            return { ok: true, sessionId };
+            return { id: conversationId, object: "conversation.deleted", deleted: true };
         }
         if (!res.ok) {
             throw await toConnectorError(res);
@@ -141,55 +188,59 @@ export class OneConnectorClient {
     async #recoverTurnByPolling(sessionId, alreadyEmittedText, options) {
         let emitted = alreadyEmittedText;
         for (let attempt = 0; attempt < this.#maxPollAttempts; attempt++) {
-            const detail = await this.getSession(sessionId, options);
-            const latestTurn = detail.turns[detail.turns.length - 1];
-            const latestText = latestTurn?.assistantResponse ?? "";
+            const [conversation, itemList] = await Promise.all([
+                this.getConversation(sessionId, options),
+                this.listConversationItems(sessionId, options),
+            ]);
+            const latestAssistant = [...itemList.data]
+                .reverse()
+                .find((item) => item.role === "assistant");
+            const latestText = extractItemText(latestAssistant);
             if (latestText.length > emitted.length && latestText.startsWith(emitted)) {
                 const delta = latestText.slice(emitted.length);
                 emitted = latestText;
                 options.onDelta?.(delta);
             }
-            if (!detail.inProgress) {
-                options.onRecovered?.(detail);
-                if (latestTurn?.status === "error" || latestTurn?.status === "aborted") {
-                    throw new OneConnectorError(`Recovered turn ended with status "${latestTurn.status}"`, {
+            if (conversation.metadata.in_progress !== "true") {
+                options.onRecovered?.(conversation, itemList.data);
+                if (latestAssistant?.status === "incomplete") {
+                    throw new OneConnectorError("Recovered turn ended in an incomplete state", {
                         status: 502,
-                        code: latestTurn.status === "aborted" ? "CANCELLED" : "PROVIDER_ERROR",
+                        code: "provider_error",
                     });
                 }
                 return {
-                    sessionId: detail.sessionId,
+                    sessionId: conversation.id,
                     text: latestText || emitted,
-                    title: detail.title ?? undefined,
-                    ...(latestTurn?.followUps ? { followUps: latestTurn.followUps } : {}),
                     recovered: true,
                 };
             }
             await sleep(this.#pollIntervalMs, options.signal);
         }
-        throw new OneConnectorError("Timed out polling detached session turn", {
+        throw new OneConnectorError("Timed out polling detached conversation turn", {
             status: 504,
-            code: "TIMEOUT",
+            code: "timeout",
         });
     }
     async streamChat(options) {
         const recover = options.recoverOnDisconnect !== false;
         let activeSessionId = options.sessionId;
         let collectedText = "";
-        let latestTitle;
-        let followUps;
         let usage;
-        let sawDone = false;
-        const res = await this.#fetchImpl(`${this.#baseUrl}/v1/chat/stream`, {
+        let sawFinish = false;
+        const headers = this.#buildHeaders(options, true);
+        if (options.sessionId) {
+            headers["X-Session-Id"] = options.sessionId;
+        }
+        const res = await this.#fetchImpl(`${this.#baseUrl}/v1/chat/completions`, {
             method: "POST",
-            headers: this.#buildHeaders(options, true),
+            headers,
             signal: options.signal,
             body: JSON.stringify({
-                provider: options.provider ?? this.#defaultProvider,
-                userPrompt: options.userPrompt,
-                ...(options.sessionId ? { sessionId: options.sessionId } : {}),
-                ...(options.generateTitle ? { generateTitle: true } : {}),
-                ...(options.generateFollowUps ? { generateFollowUps: true } : {}),
+                model: options.model ?? this.#defaultModel,
+                messages: [{ role: "user", content: options.userPrompt }],
+                stream: true,
+                ...(options.includeUsage ? { stream_options: { include_usage: true } } : {}),
             }),
         });
         if (!res.ok) {
@@ -199,43 +250,44 @@ export class OneConnectorClient {
             }
             throw error;
         }
+        const returnedSessionId = res.headers.get("X-Session-Id")?.trim();
+        if (returnedSessionId) {
+            activeSessionId = returnedSessionId;
+            options.onSessionId?.(returnedSessionId);
+        }
         if (!res.body) {
             throw new OneConnectorError("Missing SSE response body", { status: 502 });
         }
         try {
-            for await (const event of parseSseStream(res.body)) {
-                if (event.type === "meta") {
-                    activeSessionId = event.sessionId;
-                    if (event.title)
-                        latestTitle = event.title;
-                    options.onMeta?.(event);
-                }
-                else if (event.type === "delta") {
-                    collectedText += event.text;
-                    options.onDelta?.(event.text);
-                }
-                else if (event.type === "done") {
-                    sawDone = true;
-                    activeSessionId = event.sessionId;
-                    if (event.title)
-                        latestTitle = event.title;
-                    if (event.followUps)
-                        followUps = event.followUps;
-                    if (event.usage)
-                        usage = event.usage;
-                    options.onDone?.(event);
-                }
-                else if (event.type === "error") {
-                    throw new OneConnectorError(event.message, {
+            for await (const frame of parseSseStream(res.body)) {
+                if ("error" in frame && frame.error) {
+                    throw new OneConnectorError(frame.error.message || "Provider execution failed", {
                         status: 502,
-                        code: event.code,
+                        code: frame.error.code ?? undefined,
+                        type: frame.error.type,
+                        param: frame.error.param,
                     });
+                }
+                const chunk = frame;
+                const choice = chunk.choices?.[0];
+                if (choice?.delta?.content) {
+                    collectedText += choice.delta.content;
+                    options.onDelta?.(choice.delta.content);
+                }
+                if (choice?.finish_reason) {
+                    sawFinish = true;
+                }
+                if (chunk.usage) {
+                    usage = {
+                        inputTokens: chunk.usage.prompt_tokens,
+                        outputTokens: chunk.usage.completion_tokens,
+                    };
                 }
             }
         }
         catch (error) {
             if (recover &&
-                !sawDone &&
+                !sawFinish &&
                 activeSessionId &&
                 !(error instanceof OneConnectorError) &&
                 !options.signal?.aborted) {
@@ -243,20 +295,19 @@ export class OneConnectorClient {
             }
             throw error;
         }
-        if (!sawDone && recover && activeSessionId && !options.signal?.aborted) {
+        if (!sawFinish && recover && activeSessionId && !options.signal?.aborted) {
             return this.#recoverTurnByPolling(activeSessionId, collectedText, options);
         }
         if (!activeSessionId) {
-            throw new OneConnectorError("Stream ended before receiving session metadata", {
+            throw new OneConnectorError("Stream completed without X-Session-Id header", {
                 status: 502,
-                code: "PROVIDER_ERROR",
+                code: "provider_error",
             });
         }
+        options.onDone?.(usage);
         return {
             sessionId: activeSessionId,
             text: collectedText,
-            title: latestTitle,
-            ...(followUps ? { followUps } : {}),
             usage,
             recovered: false,
         };

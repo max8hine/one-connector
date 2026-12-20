@@ -40,9 +40,7 @@ export interface OpenAICompatDeps extends StreamDeps {
 }
 
 export function isOpenAICompatPath(reqPath: string): boolean {
-  return (
-    reqPath === "/v1/chat/completions" || reqPath === "/v1/models" || reqPath === "/v1/audio/speech"
-  );
+  return reqPath === "/v1" || reqPath.startsWith("/v1/");
 }
 
 export function buildOpenAIErrorBody(input: {
@@ -194,15 +192,28 @@ export function listOpenAIModels(
     });
   }
 
+  const agyInstance = deps.registry.getInstance("antigravity");
   const effectiveAgyModel = resolveEffectiveAntigravityModel(deps.config, sourceId, sourceFeature);
-  if (
-    effectiveAgyModel &&
-    deps.registry.getInstance("antigravity") &&
-    !seen.has(effectiveAgyModel)
-  ) {
+  if (effectiveAgyModel && agyInstance && !seen.has(effectiveAgyModel)) {
     seen.add(effectiveAgyModel);
     data.push({
       id: effectiveAgyModel,
+      object: "model",
+      created,
+      owned_by: "antigravity",
+    });
+  }
+
+  const agyImageModel = deps.config.agyImageModel?.trim();
+  if (
+    agyImageModel &&
+    agyInstance &&
+    agyInstance.capabilities.imageGeneration &&
+    !seen.has(agyImageModel)
+  ) {
+    seen.add(agyImageModel);
+    data.push({
+      id: agyImageModel,
       object: "model",
       created,
       owned_by: "antigravity",
@@ -457,6 +468,63 @@ export function handleOpenAIModels(
 
   const sourceFeature = c.req.header("x-source-feature")?.trim().slice(0, 64) || undefined;
   return c.json(listOpenAIModels(deps, source.sourceId, sourceFeature));
+}
+
+export function handleOpenAIModelById(
+  c: Context<{ Variables: TunnelVariables }>,
+  deps: OpenAICompatDeps,
+): Response {
+  const requestId = c.get("requestId");
+  const source = c.get("source");
+  const sourceRateLimits = resolveSourceRateLimits(deps.config, source.sourceId);
+
+  const actor = deps.securityGuard.resolveActor({
+    sourceId: source.sourceId,
+    endUserId: c.req.header("x-end-user-id"),
+    endUserIp: c.req.header("x-end-user-ip"),
+    userRateLimitMaxOverride: sourceRateLimits.userRateLimitMax,
+    sourceFallbackRateLimitMaxOverride: sourceRateLimits.sourceFallbackRateLimitMax,
+  });
+
+  const rateCheck = deps.securityGuard.checkRateLimit({
+    sourceId: source.sourceId,
+    actor,
+    requestId,
+  });
+
+  if (!rateCheck.allowed) {
+    if (rateCheck.retryAfterSeconds !== undefined) {
+      c.header("Retry-After", String(rateCheck.retryAfterSeconds));
+    }
+    return respondOpenAIError(c, rateCheck.tripped ? 503 : 429, {
+      message: rateCheck.reason ?? "Rate limit exceeded",
+      type: rateCheck.tripped ? "server_error" : "rate_limit_error",
+      code: rateCheck.tripped ? "cutoff" : "rate_limit_exceeded",
+    });
+  }
+
+  const rawModel = c.req.param("model") ?? "";
+  let requestedModel = rawModel;
+  try {
+    requestedModel = decodeURIComponent(rawModel);
+  } catch {
+    requestedModel = rawModel;
+  }
+
+  const sourceFeature = c.req.header("x-source-feature")?.trim().slice(0, 64) || undefined;
+  const found = listOpenAIModels(deps, source.sourceId, sourceFeature).data.find(
+    (model) => model.id === requestedModel,
+  );
+  if (!found) {
+    return respondOpenAIError(c, 404, {
+      message: `The model "${requestedModel}" does not exist or is not allowed by server model pinning.`,
+      type: "invalid_request_error",
+      param: "model",
+      code: "model_not_found",
+    });
+  }
+
+  return c.json(found);
 }
 
 export async function handleOpenAIChatCompletions(

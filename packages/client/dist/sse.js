@@ -1,7 +1,7 @@
 /**
- * Chunk-safe Server-Sent Events parser for OneConnector streams.
+ * Chunk-safe Server-Sent Events parser for OpenAI-compatible streams.
  * Handles arbitrary TCP/ReadableStream chunk boundaries, CRLF/LF newlines,
- * and silently ignores comment heartbeat lines starting with `:`.
+ * and silently ignores comment heartbeat lines starting with `:` and `[DONE]`.
  */
 export async function* parseSseStream(body) {
     const reader = body.getReader();

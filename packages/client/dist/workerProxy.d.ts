@@ -8,7 +8,8 @@ export interface WorkerProxyOptions extends OneConnectorClientOptions {
 /**
  * Ready-to-drop Fetch handler helper for Cloudflare Workers, Next.js Route
  * Handlers, or Hono apps so credentials stay strictly server-side while
- * forwarding streaming SSE, session sync, list, and delete routes cleanly.
+ * forwarding OpenAI-compatible chat, models, images, audio speech, and
+ * conversations routes cleanly.
  */
 export declare function createOneConnectorProxyHandler(options: WorkerProxyOptions): (request: Request) => Promise<Response>;
 //# sourceMappingURL=workerProxy.d.ts.map

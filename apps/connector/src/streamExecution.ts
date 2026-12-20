@@ -214,10 +214,11 @@ export function resolveEffectiveAntigravityModel(
 }
 
 /**
- * Shared detached turn execution engine used by both `/v1/chat/stream` and
- * OpenAI-compatible `/v1/chat/completions`. Enforces global profile rules,
- * session scoping, concurrency caps, SQLite commit-before-release, and
- * SecurityGuard anomaly accounting identically across wire protocols.
+ * Shared detached turn execution engine used by both OpenAI-compatible
+ * `/v1/chat/completions` and loopback-only `/admin/playground/stream`. Enforces
+ * global profile rules, session scoping, concurrency caps, SQLite
+ * commit-before-release, and SecurityGuard anomaly accounting identically across
+ * wire protocols.
  */
 export function startConnectorTurn(
   deps: StreamDeps,

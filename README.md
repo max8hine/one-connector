@@ -44,14 +44,14 @@ Built with **TypeScript**, **Hono**, **Zod**, **Node `node:sqlite`**, and **Vite
 Running an AI CLI on your own machine behind Cloudflare Tunnel lets edge Workers or static sites stream responses without managing GPU servers or third-party proxy fees—but exposing a local CLI directly is risky. `OneConnector` adds the thin safety and observability layer in between:
 
 - **Dual-Port Isolation (Loopback Only):**
-  - `127.0.0.1:4310` (**Tunnel API**) — mapped to Cloudflare Tunnel (`/health`, `/v1/chat/stream`, `/v1/chat/completions`, `/v1/models`, `/v1/sessions`, `/v1/sessions/:sessionId`).
+  - `127.0.0.1:4310` (**Tunnel API**) — mapped to Cloudflare Tunnel (OpenAI-compatible `/v1/models`, `/v1/models/:model`, `/v1/chat/completions`, `/v1/images/generations`, `/v1/audio/speech`, `/v1/conversations*`, plus passive `/health`).
   - `127.0.0.1:4311` (**Admin API**) — local-only (`/admin/summary`, `/admin/timeseries`, `/admin/config`, `/admin/alerts/*`, `/admin/logs`, `/admin/sessions`, `/admin/jobs`, `/admin/events`, `/admin/playground/stream`), never exposed through the tunnel.
 - **Fail-Closed Zero Trust Auth:** Verifies `Cf-Access-Jwt-Assertion` signatures via Cloudflare Access JWKS (`jose`) and maps Service Token `common_name` values to caller labels (`SOURCE_MAP`)—never falling back to local Bearer keys when an Access header is present.
 - **Profile Isolation & Subprocess Sandboxing:**
   - A single global profile in `profiles/` (`AGENTS.md` + locked-down `agy-settings.json`) is enforced by default, with optional server-side per-source overrides via `SOURCE_PROFILE_MAP` (never client-selectable).
   - Child processes receive only an allowlisted environment (`PATH`, `HOME`, explicit overrides)—host secrets never bleed into CLI subprocesses.
   - Untrusted user prompts are fenced in `<user_input>...</user_input>` with literal delimiter tags escaped.
-- **Pluggable Provider Seam & Dual Wire Protocols:** `ProviderDriver` / `ProviderInstance` separation in `@one-connector/provider-core` supports `antigravity`, `claude-code`, and dev `mock` drivers across both native `/v1/chat/stream` and OpenAI-compatible `/v1/chat/completions`.
+- **Pluggable Provider Seam & OpenAI Wire Protocol:** `ProviderDriver` / `ProviderInstance` separation in `@one-connector/provider-core` supports `antigravity`, `claude-code`, `tts`, and dev `mock` drivers behind a uniform OpenAI-compatible `/v1/*` surface (see [docs/openai-migration.md](./docs/openai-migration.md) if upgrading from earlier native routes).
 - **Observability, Dashboard & Out-of-Band Alerts:** Concurrency semaphore (`429 BUSY`), early-stop `AbortController` cancellation with POSIX process-group cleanup (`SIGINT` → `SIGKILL`), 15s SSE keepalive heartbeats, `node:sqlite` WAL logs + time-series metrics, live transcript viewer, and optional Discord/Slack/Telegram/JSON webhook alerts (`ALERT_WEBHOOK_URL`).
 
 ## Architecture
@@ -86,19 +86,19 @@ sequenceDiagram
     participant DB as SQLite (connector.db)
     participant Agy as agy CLI
 
-    Client->>API: POST /v1/chat/stream (prompt, sessionId?)
+    Client->>API: POST /v1/chat/completions (messages, stream: true, X-Session-Id?)
     API->>DB: resolveOrCreateSession (stores actor_key)
     API->>DB: evictExcessUserSessions (if MAX_SESSIONS_PER_USER > 0, skip active)
     API-->>Agy: (async, ID-scoped) agy conversations clean --yes <evicted_ids>
     API->>DB: insertSessionTurn (status = 'running', assistant_response = NULL)
     API->>JM: tryAcquire (AbortController + liveTurn buffer)
     API->>Runner: start detached turn (DetachedSseRelay)
-    API-->>Client: SSE meta { requestId, sessionId, title? }
+    API-->>Client: HTTP 200 (X-Session-Id header) + SSE role chunk
 
     loop Streaming deltas
         Agy-->>Runner: text delta
         Runner->>JM: appendLiveResponse(delta)
-        Runner-->>Client: SSE delta (if still connected)
+        Runner-->>Client: SSE chat.completion.chunk (if still connected)
     end
 
     Note over Client,API: Connection drops / app backgrounded
@@ -109,18 +109,18 @@ sequenceDiagram
     Runner->>JM: jobHandle.finish('completed')  [after DB commit]
 
     Note over Client,API: Client reconnects later
-    Client->>API: GET /v1/sessions/:sessionId
+    Client->>API: GET /v1/conversations/:id & GET /v1/conversations/:id/items
     API->>DB: getSessionDetail (sessions + session_turns)
-    API->>JM: attachLiveTurnState (inProgress + live partial text if running)
-    API-->>Client: { inProgress: false, turns: [..., { status: 'success', assistantResponse }] }
+    API->>JM: attachLiveTurnState (metadata.in_progress + live partial text if running)
+    API-->>Client: { metadata: { in_progress: "false" }, items: [..., { status: "completed" }] }
 ```
 
 Key lifecycle invariants:
 
-- **Commit-before-release:** SQLite `session_turns` and `request_logs` are committed before `JobManager` releases the active job slot, so polling `GET /v1/sessions/:sessionId` never hits a gap between `inProgress: true` and the saved answer.
+- **Commit-before-release:** SQLite `session_turns` and `request_logs` are committed before `JobManager` releases the active job slot, so polling `GET /v1/conversations/:id` never hits a gap between `metadata.in_progress === "true"` and the saved answer.
 - **Startup crash recovery:** On boot, `reconcileInterruptedTurns()` flips any leftover `status = 'running'` turns from a crashed/restarted connector process to `aborted`.
-- **Bounded detachment & explicit cancel:** Background turns remain bounded by `MAX_CONCURRENT_JOBS`, one active turn per session (`409 SESSION_BUSY`), `DEFAULT_TURN_TIMEOUT_MS`, `MAX_OUTPUT_CHARS`, `POST /admin/jobs/:id/cancel`, `DELETE /v1/sessions/:sessionId`, and `SecurityGuard.tripCutoff()`.
-- **ID-scoped cache cleanup:** Eviction, TTL pruning, and `DELETE /v1/sessions/:sessionId` call `agy conversations clean --yes <id...>` only with validated `provider_conversation_id`s owned by `OneConnector`, leaving unrelated local `agy` conversations untouched.
+- **Bounded detachment & explicit cancel:** Background turns remain bounded by `MAX_CONCURRENT_JOBS`, one active turn per session (`409 session_busy`), `DEFAULT_TURN_TIMEOUT_MS`, `MAX_OUTPUT_CHARS`, `POST /admin/jobs/:id/cancel`, `DELETE /v1/conversations/:id`, and `SecurityGuard.tripCutoff()`.
+- **ID-scoped cache cleanup:** Eviction, TTL pruning, and `DELETE /v1/conversations/:id` call `agy conversations clean --yes <id...>` only with validated `provider_conversation_id`s owned by `OneConnector`, leaving unrelated local `agy` conversations untouched.
 
 ## Security Measures
 
@@ -210,48 +210,45 @@ Send these headers on every call (`POST`, `GET`, and `DELETE`):
 
 ### 4. Endpoints & Streaming Contract
 
-1. **Stream a turn — `POST /v1/chat/stream`**
-   - Body: `{ "provider": "antigravity", "userPrompt": "...", "sessionId"?: "<uuid>", "generateTitle"?: true, "generateFollowUps"?: true }` (`userPrompt` ≤ 4,000 chars, total body ≤ 16 KB; use `"mock"` in local offline dev when `ENABLE_MOCK_PROVIDER=true`).
-   - Omit `sessionId` on the first turn; pass the returned UUID on follow-up turns.
-   - Response is `text/event-stream`. Parse `data: <json>` lines and ignore keepalive comment lines starting with `:`:
-     - `meta`: `{ type: "meta", requestId, sessionId, provider, title? }` — **persist `sessionId` immediately** (before `done`) so interrupted first turns can recover.
-     - `delta`: `{ type: "delta", text }` — append `text` to the active assistant message.
-     - `done`: `{ type: "done", sessionId, title?, followUps?, usage? }` — finalize the turn and persist `title` / per-turn `followUps` if present.
-     - `error`: `{ type: "error", code, message }` — handle per the Error Matrix below.
-2. **List actor sessions — `GET /v1/sessions?limit=20&offset=0`**
-   - Returns `{ sessions: [{ sessionId, provider, title, inProgress, requestCount, totalInputTokens, totalOutputTokens, lastPromptPreview, createdAt, updatedAt }], limit, offset }`, strictly scoped to the authenticated `(source_id, actor_key)`.
-3. **Sync / recover a session — `GET /v1/sessions/:sessionId`**
-   - Returns `{ sessionId, provider, title, inProgress, requestCount, totalInputTokens, totalOutputTokens, createdAt, updatedAt, turns }`.
-   - Use on page reload, SSE disconnect, or `409 SESSION_BUSY`.
-4. **Delete a session — `DELETE /v1/sessions/:sessionId`**
-   - Deletes SQLite history, cancels any running turn on that session, and cleans the provider cache. Treat `404` as idempotent success.
-5. **OpenAI-compatible chat & models — `POST /v1/chat/completions` & `GET /v1/models`**
-   - Drop-in compatibility for OpenAI SDKs and Vercel AI SDK (`stream: true` or non-streaming JSON). Pass `X-Session-Id: <uuid>` for stateful sessions, or send stateless `messages` history.
+All `/v1/*` endpoints are OpenAI-compatible and return `{ error: { message, type, param, code } }` on failure. See [docs/openai-migration.md](./docs/openai-migration.md) if migrating from the removed legacy routes.
+
+1. **Models — `GET /v1/models` & `GET /v1/models/:model`**
+   - Lists registered provider IDs, effective pinned models (including `AGY_IMAGE_MODEL` when set), and `gemini-3.8-flash-lite-tts` when TTS is enabled.
+2. **Chat Completions — `POST /v1/chat/completions`**
+   - Supports `stream: true` (`chat.completion.chunk` SSE ending in `data: [DONE]`, optional `stream_options.include_usage`) and non-streaming JSON.
+   - Persist the returned `X-Session-Id` header immediately and send it on follow-up turns for stateful multi-turn sessions (when omitted, prior messages in `messages` are flattened).
+3. **Images Generations — `POST /v1/images/generations`**
+   - Body: `{ "model"?: "antigravity", "prompt": "...", "size"?: "1024x1024", "n"?: 1, "response_format"?: "b64_json" }` (16 KB body limit).
+   - Returns `{ created, data: [{ b64_json }] }`. Supported sizes: `auto`/`256x256`/`512x512`/`1024x1024` (`1:1`), `1024x768`/`1280x960` (`4:3`), `1280x720`/`1536x1024`/`1792x1024` (`16:9`).
+4. **Audio Speech — `POST /v1/audio/speech`**
+   - OpenAI-compatible speech synthesis powered by Gemini 3.8 Flash-Lite TTS.
+5. **Conversations — `POST /v1/conversations`, `GET /v1/conversations`, `GET /v1/conversations/:id`, `GET /v1/conversations/:id/items`, `DELETE /v1/conversations/:id`**
+   - Actor-scoped conversation management and detached turn recovery (`metadata.in_progress === "true"` while running; latest assistant item status `"in_progress" | "completed" | "incomplete"`). `GET /v1/conversations` is a connector list extension matching OpenAI's `{ object: "list", data, first_id, last_id, has_more }` envelope.
 6. **Health check — `GET /health`**
    - Passive readiness check (no auth required, never spawns a CLI turn).
 
 ### 5. Reconnect & Error Handling Matrix
 
-| Condition / HTTP Status                    | Error `code`                            | Required Client Behavior                                                                                                                                                                                          |
-| ------------------------------------------ | --------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| SSE disconnect, app backgrounded, or `409` | `SESSION_BUSY`                          | Call `GET /v1/sessions/:sessionId`. While `inProgress === true` (latest turn `status === "running"`), render its `assistantResponse` as live partial output and poll every `1.5–2s` until `inProgress === false`. |
-| `404` or SSE `error`                       | `SESSION_NOT_FOUND` / `SESSION_EXPIRED` | Clear the stored `sessionId` and start a fresh turn (session was evicted by the per-user cap or deleted).                                                                                                         |
-| `429`                                      | `BUSY` / `RATE_LIMITED`                 | Show retryable busy/rate-limit feedback; respect the `Retry-After` response header when present.                                                                                                                  |
-| `503`                                      | `CUTOFF`                                | Show temporary service pause; do not tight-loop retry.                                                                                                                                                            |
-| `403`                                      | `UNSAFE_PROMPT`                         | Reject the prompt in UI; do not auto-retry.                                                                                                                                                                       |
-| `401` / `403`                              | _(auth / scope error)_                  | Verify Access/Bearer credentials and ensure `X-End-User-Id` / `X-End-User-Ip` match the session owner.                                                                                                            |
-| `400` / `413`                              | _(validation / size)_                   | Enforce `userPrompt` ≤ 4,000 chars and request body ≤ 16 KB client-side.                                                                                                                                          |
+| Condition / HTTP Status                    | `error.code`                                             | Required Client Behavior                                                                                                                                                                                              |
+| ------------------------------------------ | -------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| SSE disconnect, app backgrounded, or `409` | `session_busy`                                           | Poll `GET /v1/conversations/:id` and `GET /v1/conversations/:id/items` every `1.5–2s` until `metadata.in_progress !== "true"`. Render the latest assistant item (`content[0].text`) while `status === "in_progress"`. |
+| `404`                                      | `session_not_found` / `conversation_not_found`           | Clear the stored `X-Session-Id` and start a fresh turn (conversation was evicted by the per-user cap or deleted).                                                                                                     |
+| `429`                                      | `busy` / `rate_limit_exceeded`                           | Show retryable busy/rate-limit feedback; respect the `Retry-After` response header when present.                                                                                                                      |
+| `503`                                      | `cutoff`                                                 | Show temporary service pause; do not tight-loop retry.                                                                                                                                                                |
+| `403`                                      | `unsafe_prompt`                                          | Reject the prompt in UI; do not auto-retry.                                                                                                                                                                           |
+| `401` / `403`                              | `invalid_api_key` / `forbidden` / `*_mismatch`           | Verify Access/Bearer credentials and ensure `X-End-User-Id` / `X-End-User-Ip` match the conversation owner.                                                                                                           |
+| `400` / `413`                              | `invalid_request` / `invalid_size` / `request_too_large` | Enforce prompt limits (`4,000` chars default) and body limits client-side (`16 KB` for images/speech).                                                                                                                |
 
 ### 6. Implementation Checklist
 
 An integration is complete when all of the following are verified:
 
-- [ ] Server/Worker proxy routes exist for chat stream (`POST`), optional session listing (`GET /v1/sessions`), session sync (`GET /v1/sessions/:id`), and session delete (`DELETE /v1/sessions/:id`) with zero credentials in browser bundles—or use `@one-connector/client` (`pnpm add "github:max8hine/one-connector#v0.1.0&path:packages/client"`) / OpenAI SDK (`POST /v1/chat/completions`).
+- [ ] Server/Worker proxy routes forward `/v1/chat/completions`, `/v1/images/generations`, `/v1/audio/speech`, `/v1/models`, and `/v1/conversations*` with zero credentials in browser bundles—or use `@one-connector/client` / the official `openai` SDK.
 - [ ] Auth headers switch cleanly between local Bearer (`http://127.0.0.1:4310`) and production Cloudflare Access Service Token headers via env vars.
 - [ ] `X-Request-Id`, `X-Source-Feature`, and consistent `X-End-User-Id` / `X-End-User-Ip` headers are forwarded on every request.
-- [ ] SSE parser handles chunk boundaries, ignores `:` heartbeat comments, persists `meta.sessionId` immediately on `meta`, streams `delta.text`, and saves `done.title`.
-- [ ] Dropped streams and `409 SESSION_BUSY` fall back to polling `GET /v1/sessions/:sessionId` until `inProgress === false`.
-- [ ] Deleting a chat calls `DELETE /v1/sessions/:sessionId` (treating `404` as success), and `404 SESSION_NOT_FOUND` / `SESSION_EXPIRED` clears stale `sessionId` state.
+- [ ] SSE parser handles OpenAI `chat.completion.chunk` frames and `[DONE]`, ignores `:` keepalives, and persists `X-Session-Id` immediately.
+- [ ] Dropped streams and `409 session_busy` fall back to polling `GET /v1/conversations/:id` + `/items` until `metadata.in_progress !== "true"`.
+- [ ] Deleting a chat calls `DELETE /v1/conversations/:id` (treating `404` as success), and `404` clears stale `X-Session-Id` state.
 
 ## Running Locally
 
@@ -273,59 +270,35 @@ With `ENABLE_MOCK_PROVIDER=true` in `.env` (or using `"provider":"antigravity"`)
 ```bash
 curl http://127.0.0.1:4310/health
 
-curl -N -X POST http://127.0.0.1:4310/v1/chat/stream \
+curl -N -X POST http://127.0.0.1:4310/v1/chat/completions \
   -H "Content-Type: application/json" \
   -H "Authorization: Bearer <YOUR_LOCAL_API_KEY>" \
-  -d '{"provider":"mock","userPrompt":"Hello!","generateTitle":true}'
+  -d '{"model":"mock","messages":[{"role":"user","content":"Hello!"}],"stream":true}'
 ```
 
-## HTTP / SSE Wire Contract
+## OpenAI-Compatible Wire Contract (`/v1/*`)
 
-### `POST /v1/chat/stream`
+> Upgrading from earlier native routes (`/v1/chat/stream`, `/v1/images/generate`, `/v1/sessions*`)? See [docs/openai-migration.md](./docs/openai-migration.md).
 
-Creates a new session (when `sessionId` is omitted) or continues an existing session (when `sessionId` is provided). Unknown `sessionId` values return **`404`** (`SESSION_NOT_FOUND`); concurrent turns on the same session return **`409`** (`SESSION_BUSY`).
+### `GET /v1/models`, `GET /v1/models/:model` & `POST /v1/chat/completions`
 
-**Request JSON:**
+OpenAI Chat Completions & Models compatibility routed through `SecurityGuard`, fail-closed auth, model pinning, concurrency semaphore, detached execution, and SQLite logging:
 
-```json
-{
-  "provider": "antigravity",
-  "userPrompt": "What services do you offer?",
-  "sessionId": "optional-existing-session-uuid",
-  "generateTitle": true,
-  "generateFollowUps": true
-}
-```
-
-- `sessionId` _(optional)_ — omit to start a new session; pass an existing UUID to continue that thread.
-- `generateTitle` _(optional, default `false`)_ — opt-in LLM title generation. Returns an updated `title` (≤ 60 chars, keyword-style for dense multi-topic context) in the `done` SSE event and persists it on the session without leaking tags into streamed `delta` text.
-- `generateFollowUps` _(optional, default `false`)_ — opt-in LLM follow-up prompt generation. Returns up to 3 concise follow-up prompts (`followUps?: string[]`, each ≤ 120 chars) in the `done` SSE event and persists them per turn on `turns[].followUps` in `GET /v1/sessions/:sessionId` without leaking tags into streamed `delta` text. Omitted when disabled, unavailable, or when a turn ends in `error`/`aborted`/`blocked`.
-
-Optional headers:
-
-- `X-Request-Id` — echoed back and persisted for cross-system tracing
-- `X-Source-Feature` — feature tag recorded in request logs
-- `X-End-User-Id` — optional end-user identifier forwarded by an authenticated client app for per-user rate limiting (default `20` requests/hour)
-- `X-End-User-Ip` — optional visitor IP forwarded by an authenticated client app (e.g. from `CF-Connecting-IP`); `one-connector` immediately hashes it with `HMAC-SHA256` before storing `actor_key` so raw IPs are never persisted
-
-**Response (`Content-Type: text/event-stream`):**
-
-```json
-{ "type": "meta", "requestId": "...", "sessionId": "uuid", "provider": "antigravity", "title": "Previous Title" }
-{ "type": "delta", "text": "We offer..." }
-{ "type": "done", "sessionId": "uuid", "title": "Updated Context Title", "followUps": ["What are your hours?", "How do I get started?"], "usage": { "inputTokens": 120, "outputTokens": 45 } }
-{ "type": "error", "code": "BUSY" | "TIMEOUT" | "PROVIDER_ERROR" | "SESSION_EXPIRED" | "SESSION_NOT_FOUND" | "SESSION_BUSY" | "CANCELLED" | "RATE_LIMITED" | "CUTOFF" | "UNSAFE_PROMPT", "message": "..." }
-```
-
-### `GET /v1/models` & `POST /v1/chat/completions` (OpenAI-Compatible)
-
-Drop-in OpenAI Chat Completions compatibility routed through the exact same `SecurityGuard`, fail-closed auth, model pinning, concurrency semaphore, detached execution, and SQLite logging:
-
-- `GET /v1/models` lists registered chat provider IDs (`antigravity`, `claude-code`, `mock`), the caller's effective pinned model, and `gemini-3.8-flash-lite-tts` when the TTS provider is enabled.
+- `GET /v1/models` lists registered chat provider IDs (`antigravity`, `claude-code`, `mock`), the caller's effective pinned model, `AGY_IMAGE_MODEL` (when set), and `gemini-3.8-flash-lite-tts` when the TTS provider is enabled.
+- `GET /v1/models/:model` returns the matching model object or `404 model_not_found`.
 - `POST /v1/chat/completions` supports both streaming (`stream: true`, `chat.completion.chunk` SSE ending in `data: [DONE]`, optional `stream_options.include_usage`) and non-streaming JSON responses.
 - Model pinning is fail-closed: only registered chat provider IDs, the caller's pinned model (`SOURCE_MODEL_MAP` / `AGY_DEFAULT_MODEL` / `SOURCE_CLAUDE_MODEL_MAP` / `CLAUDE_DEFAULT_MODEL`), or `default`/`auto` are accepted; unpinned models (including `gemini-3.8-flash-lite-tts`) return `404 model_not_found`.
-- Custom `system`/`developer` messages, `tools`/`functions`, and `n > 1` are rejected while global profile locking is active.
+- Custom `system`/`developer` messages, `tools`/`functions`, `n > 1`, and multimodal `image_url` parts are rejected while global profile locking is active. Sampling parameters (`temperature`, `top_p`, `stop`, `max_tokens`, `max_completion_tokens`) are accepted and ignored by headless CLIs.
 - Pass `X-Session-Id: <uuid>` for stateful multi-turn sessions (returned on every completion response).
+
+### `POST /v1/images/generations`
+
+OpenAI Images Generations endpoint backed by Antigravity image generation (16 KB body limit):
+
+- Request JSON: `{ "model"?: "antigravity", "prompt": "...", "size"?: "1024x1024", "n"?: 1, "response_format"?: "b64_json" }`
+- `size` mapping: `auto`/`256x256`/`512x512`/`1024x1024` (or omitted) → `1:1`; `1024x768`/`1280x960` → `4:3`; `1280x720`/`1536x1024`/`1792x1024` → `16:9`. Unsupported sizes return `400 invalid_size`.
+- Only `n=1` and `response_format="b64_json"` are supported.
+- Response JSON: `{ "created": 1734700000, "data": [{ "b64_json": "..." }] }`.
 
 ### `POST /v1/audio/speech` (Gemini 3.8 Flash-Lite TTS)
 
@@ -337,7 +310,7 @@ Single-speaker, stateless OpenAI-compatible speech synthesis powered directly by
   - `stream_format`: `"audio"` (chunked binary WAV stream with `Cache-Control: no-store`)
 - **Request JSON body**:
   - `input` (string, required): Text to synthesize (max `TTS_MAX_INPUT_CHARS`, default `4096`, hard max `8192`). Inline vocal tags such as `<laugh>`, `<sigh>`, `<cough>`, `<breath>`, `<short pause>`, and `|mhm|` are passed through verbatim.
-  - `voice` (string, optional, default `TTS_DEFAULT_VOICE` = `"Kore"`): Case-insensitive match against the 30 prebuilt Gemini TTS voices below or any alias defined in `TTS_VOICE_ALIAS_MAP`. Unknown voices return `400 invalid_voice`.
+  - `voice` (string, optional, default `TTS_DEFAULT_VOICE` = `"Enceladus"`): Case-insensitive match against the 30 prebuilt Gemini TTS voices below or any alias defined in `TTS_VOICE_ALIAS_MAP`. Unknown voices return `400 invalid_voice`.
   - `emotion` (string, optional, max `100` chars): Short emotion tag mapped into Gemini `speech_metadata.style`.
   - `instructions` (string, optional, max `500` chars): Delivery/style guidance combined with `emotion` into `speech_metadata.style`.
 - **Auto-enablement & `/health`**:
@@ -356,44 +329,15 @@ Single-speaker, stateless OpenAI-compatible speech synthesis powered directly by
 | `Laomedeia` | `Achernar`      | `Alnilam`      | `Schedar`   | `Gacrux`     | `Pulcherrima` |
 | `Achird`    | `Zubenelgenubi` | `Vindemiatrix` | `Sadachbia` | `Sadaltager` | `Sulafat`     |
 
-### `GET /v1/sessions`
+### `POST /v1/conversations`, `GET /v1/conversations`, `GET /v1/conversations/:id`, `GET /v1/conversations/:id/items`, & `DELETE /v1/conversations/:id`
 
-Lists sessions scoped strictly to the authenticated `(source_id, actor_key)` so client apps can render a "Recent Chats" sidebar without duplicating session state. Supports `?limit=20&offset=0`.
+Actor-scoped OpenAI Conversations API surface backed by SQLite (`sessions` + `session_turns`) and strictly scoped to `(source_id, actor_key)`:
 
-### `GET /v1/sessions/:sessionId`
-
-Retrieves a session's metadata (including the latest `title`, `inProgress` flag, and token totals) and its ordered conversation `turns` (`userPrompt` + clean `assistantResponse`). When a detached turn is still running after an SSE disconnect, `inProgress` is `true` and the latest turn has `status: "running"` with the partial `assistantResponse` buffered so far. Strictly scoped to the authenticated `sourceId` and `X-End-User-Id` (`403` on cross-source/cross-user access, `404` if not found or evicted).
-
-```json
-{
-  "sessionId": "uuid",
-  "provider": "antigravity",
-  "title": "Cloudflare Tunnel · Zero Trust",
-  "inProgress": false,
-  "requestCount": 2,
-  "totalInputTokens": 240,
-  "totalOutputTokens": 90,
-  "createdAt": "2026-12-17 04:00:00",
-  "updatedAt": "2026-12-17 04:01:00",
-  "turns": [
-    {
-      "requestId": "...",
-      "userPrompt": "Explain Cloudflare Tunnel",
-      "assistantResponse": "Cloudflare Tunnel creates...",
-      "status": "success",
-      "createdAt": "2026-12-17 04:00:05"
-    }
-  ]
-}
-```
-
-### `DELETE /v1/sessions/:sessionId`
-
-Deletes a session and its `session_turns` from SQLite, cancels any in-progress turn on that session, and removes the corresponding conversation from `agy`'s local cache (`agy conversations clean --yes <id>`). Strictly scoped to the authenticated `sourceId` and `X-End-User-Id` (`403` on mismatch, `404` `SESSION_NOT_FOUND` if already deleted or evicted).
-
-```json
-{ "ok": true, "sessionId": "uuid" }
-```
+- `POST /v1/conversations` creates an empty conversation and returns `{ id, object: "conversation", created_at, metadata }`.
+- `GET /v1/conversations?limit=20&offset=0` lists actor-scoped conversations in an OpenAI `{ object: "list", data, first_id, last_id, has_more }` envelope (connector extension for Recent Chats sidebars).
+- `GET /v1/conversations/:id` returns the conversation object with `provider`, `title`, `in_progress`, `request_count`, `total_input_tokens`, `total_output_tokens`, and `updated_at` in `metadata`.
+- `GET /v1/conversations/:id/items?order=asc|desc&limit=100` returns ordered `conversation.item` message entries (`input_text` / `output_text`, `status: "in_progress" | "completed" | "incomplete"`).
+- `DELETE /v1/conversations/:id` deletes SQLite history, cancels any running turn, cleans the provider cache, and returns `{ id, object: "conversation.deleted", deleted: true }`.
 
 ### `GET /health`
 
@@ -443,19 +387,19 @@ const client = new OneConnectorClient({
   sourceFeature: "chat-widget",
 });
 
-// Streams SSE and automatically falls back to polling GET /v1/sessions/:id on drops or 409 SESSION_BUSY
+// Streams OpenAI chat.completion.chunk SSE and falls back to polling /v1/conversations/:id on drops
 const result = await client.streamChat({
   userPrompt: "Summarize our roadmap",
   sessionId: existingSessionId,
-  generateTitle: true,
+  includeUsage: true,
   endUserId: user.id,
   endUserIp: clientIp,
-  onMeta: ({ sessionId }) => saveSessionId(sessionId),
+  onSessionId: (sid) => saveSessionId(sid),
   onDelta: (text) => writeToClient(text),
 });
 
 // List actor-scoped chat history directly from OneConnector
-const { sessions } = await client.listSessions({ endUserId: user.id, limit: 20 });
+const { data: conversations } = await client.listConversations({ endUserId: user.id, limit: 20 });
 
 // Drop-in Cloudflare Worker / Fetch proxy handler (keeps credentials server-side)
 export const handleApiRequest = createOneConnectorProxyHandler({
@@ -492,36 +436,36 @@ const stream = await openai.chat.completions.create({
 for await (const chunk of stream) {
   process.stdout.write(chunk.choices[0]?.delta?.content ?? "");
 }
+
+const model = await openai.models.retrieve("antigravity");
+
+const img = await openai.images.generate({
+  model: "antigravity",
+  prompt: "Minimalist watercolor lighthouse at dawn",
+  size: "1024x1024",
+  response_format: "b64_json",
+});
+const pngBytes = Buffer.from(img.data[0]!.b64_json!, "base64");
 ```
 
 ### Option C: Raw `fetch` SSE Client
 
-Any backend or edge app (Cloudflare Worker, Next.js API route, Hono service, etc.) can also stream directly using standard `fetch` + `ReadableStream`:
+Any backend or edge app (Cloudflare Worker, Next.js API route, Hono service, etc.) can also stream directly from `POST /v1/chat/completions` using standard `fetch` + `ReadableStream`:
 
 ```ts
-export async function streamFromOneConnector(params: {
+export async function streamChatCompletion(params: {
   baseUrl: string; // e.g. "https://connector.example.com" or "http://127.0.0.1:4310"
+  model?: string;
   userPrompt: string;
   sessionId?: string;
-  generateTitle?: boolean;
   endUserId?: string;
   endUserIp?: string;
   cfAccessClientId?: string;
   cfAccessClientSecret?: string;
   bearerToken?: string;
   signal?: AbortSignal;
+  onSessionId?: (sessionId: string) => void;
   onDelta: (text: string) => void;
-  onMeta?: (meta: {
-    requestId: string;
-    sessionId: string;
-    provider: string;
-    title?: string;
-  }) => void;
-  onDone?: (done: {
-    sessionId: string;
-    title?: string;
-    usage?: { inputTokens?: number; outputTokens?: number };
-  }) => void;
 }) {
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
@@ -537,18 +481,18 @@ export async function streamFromOneConnector(params: {
     headers["Authorization"] = `Bearer ${params.bearerToken}`;
   }
 
+  if (params.sessionId) headers["X-Session-Id"] = params.sessionId;
   if (params.endUserId) headers["X-End-User-Id"] = params.endUserId;
   if (params.endUserIp) headers["X-End-User-Ip"] = params.endUserIp;
 
-  const res = await fetch(`${params.baseUrl}/v1/chat/stream`, {
+  const res = await fetch(`${params.baseUrl}/v1/chat/completions`, {
     method: "POST",
     headers,
     signal: params.signal,
     body: JSON.stringify({
-      provider: "antigravity",
-      userPrompt: params.userPrompt,
-      ...(params.sessionId ? { sessionId: params.sessionId } : {}),
-      ...(params.generateTitle ? { generateTitle: true } : {}),
+      model: params.model ?? "antigravity",
+      messages: [{ role: "user", content: params.userPrompt }],
+      stream: true,
     }),
   });
 
@@ -556,6 +500,9 @@ export async function streamFromOneConnector(params: {
     const errText = await res.text();
     throw new Error(`OneConnector error (${res.status}): ${errText}`);
   }
+
+  const returnedSessionId = res.headers.get("X-Session-Id");
+  if (returnedSessionId) params.onSessionId?.(returnedSessionId);
 
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
@@ -571,27 +518,15 @@ export async function streamFromOneConnector(params: {
 
     for (const line of lines) {
       if (!line.startsWith("data:")) continue;
-      const event = JSON.parse(line.slice(5).trim()) as
-        | {
-            type: "meta";
-            requestId: string;
-            sessionId: string;
-            provider: string;
-            title?: string;
-          }
-        | { type: "delta"; text: string }
-        | {
-            type: "done";
-            sessionId: string;
-            title?: string;
-            usage?: { inputTokens?: number; outputTokens?: number };
-          }
-        | { type: "error"; code: string; message: string };
-
-      if (event.type === "meta") params.onMeta?.(event);
-      else if (event.type === "delta") params.onDelta(event.text);
-      else if (event.type === "done") params.onDone?.(event);
-      else if (event.type === "error") throw new Error(`${event.code}: ${event.message}`);
+      const payload = line.slice(5).trim();
+      if (!payload || payload === "[DONE]") continue;
+      const chunk = JSON.parse(payload) as {
+        choices?: Array<{ delta?: { content?: string } }>;
+        error?: { code?: string; message?: string };
+      };
+      if (chunk.error) throw new Error(`${chunk.error.code}: ${chunk.error.message}`);
+      const delta = chunk.choices?.[0]?.delta?.content;
+      if (delta) params.onDelta(delta);
     }
   }
 }
@@ -614,7 +549,7 @@ Server-side per-source policy maps in `.env` (never client-selectable; profile, 
 
 - `SOURCE_PROFILE_MAP` — map a `source_id` (or `source_id:feature`) to a subdirectory inside `PROFILES_DIR` (always inherits global `agy-settings.json`).
 - `SOURCE_MODEL_MAP` / `SOURCE_CLAUDE_MODEL_MAP` — pin specific `antigravity` or `claude-code` models per `source_id` (or `source_id:feature`, validated against `AGY_ALLOWED_MODELS` / `CLAUDE_ALLOWED_MODELS`).
-- `MAX_USER_PROMPT_CHARS` / `SOURCE_MAX_PROMPT_CHARS_MAP` — override the default `4,000`-char `userPrompt` ceiling globally or per `source_id` / `source_id:feature` (hard max `32,000`; chat body limit scales automatically while `/v1/images/generate` remains `16 KB`).
+- `MAX_USER_PROMPT_CHARS` / `SOURCE_MAX_PROMPT_CHARS_MAP` — override the default `4,000`-char `userPrompt` ceiling globally or per `source_id` / `source_id:feature` (hard max `32,000`; chat body limit scales automatically while `/v1/images/generations` and `/v1/audio/speech` remain `16 KB`).
 - `SOURCE_RATE_LIMIT_MAP` — override per-actor or source-fallback hourly rate limits per `source_id` (never keyed by `X-Source-Feature`).
 
 For consumer or roleplay traffic, consider raising `UNSAFE_PROMPT_TRIP_THRESHOLD` (e.g. `5`, default `1`) so a single matched prompt still fails with `403 UNSAFE_PROMPT` without tripping the latched global `503 CUTOFF`.

@@ -3,13 +3,18 @@ import {
   ChatStreamRequestSchema,
   GEMINI_TTS_VOICES,
   GeminiTtsVoiceSchema,
-  ImageGenerateErrorResponseSchema,
-  ImageGenerateRequestSchema,
   MAX_FOLLOW_UP_CHARS,
   MAX_USER_PROMPT_CHARS,
   OpenAIChatCompletionChunkSchema,
   OpenAIChatCompletionRequestSchema,
   OpenAIChatCompletionResponseSchema,
+  OpenAIConversationCreateRequestSchema,
+  OpenAIConversationDeletedSchema,
+  OpenAIConversationItemListSchema,
+  OpenAIConversationListSchema,
+  OpenAIConversationSchema,
+  OpenAIImageGenerationRequestSchema,
+  OpenAIImageGenerationResponseSchema,
   OpenAIModelListResponseSchema,
   OpenAISpeechRequestSchema,
   SessionDetailResponseSchema,
@@ -266,64 +271,104 @@ describe("OpenAI compatibility schemas", () => {
   });
 });
 
-describe("ImageGenerateRequestSchema", () => {
-  it("accepts valid 4:3, 16:9, and 1:1 requests", () => {
-    for (const aspectRatio of ["4:3", "16:9", "1:1"] as const) {
-      const parsed = ImageGenerateRequestSchema.safeParse({
-        provider: "antigravity",
+describe("OpenAIImageGeneration schemas", () => {
+  it("validates image generation requests and b64_json responses", () => {
+    expect(
+      OpenAIImageGenerationRequestSchema.safeParse({
+        model: "antigravity",
         prompt: "Minimalist watercolor lighthouse at dawn",
-        aspectRatio,
-      });
-      expect(parsed.success).toBe(true);
-    }
-  });
-
-  it("rejects invalid aspectRatio, empty prompt, missing provider, and oversized prompt", () => {
-    expect(
-      ImageGenerateRequestSchema.safeParse({
-        provider: "antigravity",
-        prompt: "Sunset",
-        aspectRatio: "3:2",
-      }).success,
-    ).toBe(false);
-
-    expect(
-      ImageGenerateRequestSchema.safeParse({
-        provider: "antigravity",
-        prompt: "   ",
-        aspectRatio: "1:1",
-      }).success,
-    ).toBe(false);
-
-    expect(
-      ImageGenerateRequestSchema.safeParse({
-        prompt: "Sunset",
-        aspectRatio: "1:1",
-      }).success,
-    ).toBe(false);
-
-    expect(
-      ImageGenerateRequestSchema.safeParse({
-        provider: "antigravity",
-        prompt: "a".repeat(MAX_USER_PROMPT_CHARS + 1),
-        aspectRatio: "16:9",
-      }).success,
-    ).toBe(false);
-  });
-
-  it("validates structured image error payloads", () => {
-    expect(
-      ImageGenerateErrorResponseSchema.safeParse({
-        type: "error",
-        code: "NO_IMAGE_GENERATED",
-        message: "No image produced",
+        size: "1024x1024",
+        response_format: "b64_json",
+        n: 1,
       }).success,
     ).toBe(true);
+
     expect(
-      ImageGenerateErrorResponseSchema.safeParse({
-        type: "error",
-        code: "PAYLOAD_TOO_LARGE",
-        message: "Body too large",
+      OpenAIImageGenerationRequestSchema.safeParse({
+        prompt: "Sunset",
+      }).success,
+    ).toBe(true);
+
+    expect(
+      OpenAIImageGenerationRequestSchema.safeParse({
+        prompt: "   ",
+      }).success,
+    ).toBe(false);
+
+    expect(
+      OpenAIImageGenerationRequestSchema.safeParse({
+        prompt: "a".repeat(MAX_USER_PROMPT_CHARS + 1),
+      }).success,
+    ).toBe(false);
+
+    expect(
+      OpenAIImageGenerationResponseSchema.safeParse({
+        created: 1_700_000_000,
+        data: [{ b64_json: "iVBORw0KGgo=" }],
+      }).success,
+    ).toBe(true);
+  });
+});
+
+describe("OpenAI Conversations schemas", () => {
+  it("validates conversation create, resource, list, items, and deleted payloads", () => {
+    expect(
+      OpenAIConversationCreateRequestSchema.safeParse({
+        model: "mock",
+        metadata: { source: "web" },
+      }).success,
+    ).toBe(true);
+
+    const conv = {
+      id: "11111111-2222-4333-8444-555555555555",
+      object: "conversation" as const,
+      created_at: 1_700_000_000,
+      metadata: { provider: "mock", in_progress: "false" },
+    };
+    expect(OpenAIConversationSchema.safeParse(conv).success).toBe(true);
+
+    expect(
+      OpenAIConversationListSchema.safeParse({
+        object: "list",
+        data: [conv],
+        first_id: conv.id,
+        last_id: conv.id,
+        has_more: false,
+      }).success,
+    ).toBe(true);
+
+    expect(
+      OpenAIConversationItemListSchema.safeParse({
+        object: "list",
+        data: [
+          {
+            id: "msg_r1_u",
+            object: "conversation.item",
+            type: "message",
+            status: "completed",
+            role: "user",
+            content: [{ type: "input_text", text: "Hello" }],
+          },
+          {
+            id: "msg_r1_a",
+            object: "conversation.item",
+            type: "message",
+            status: "completed",
+            role: "assistant",
+            content: [{ type: "output_text", text: "Hi there!" }],
+          },
+        ],
+        first_id: "msg_r1_u",
+        last_id: "msg_r1_a",
+        has_more: false,
+      }).success,
+    ).toBe(true);
+
+    expect(
+      OpenAIConversationDeletedSchema.safeParse({
+        id: conv.id,
+        object: "conversation.deleted",
+        deleted: true,
       }).success,
     ).toBe(true);
   });
