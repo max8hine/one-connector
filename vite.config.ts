@@ -6,8 +6,10 @@ export default defineConfig({
     semi: true,
     singleQuote: false,
     printWidth: 100,
+    ignorePatterns: ["packages/client/dist/**"],
   },
   lint: {
+    ignorePatterns: ["packages/client/dist/**"],
     options: {
       typeAware: true,
     },

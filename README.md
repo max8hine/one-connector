@@ -389,7 +389,17 @@ Strictly passive—never spawns a CLI turn or interactive login. Returns uptime,
 
 ### Option A: Zero-Dependency `@one-connector/client` SDK
 
-Use `packages/client` (`@one-connector/client`) to skip hand-rolling SSE parsing, reconnect-to-poll fallback, and Worker proxying:
+Install directly from this public GitHub repo (bundled with TypeScript `.d.ts` types—no `-D` or separate `@types` package needed):
+
+```bash
+# pnpm (pinned to a release tag)
+pnpm add "github:max8hine/one-connector#v0.1.0&path:packages/client"
+
+# or universal GitHub Release tarball (works with pnpm, npm, and bun)
+pnpm add https://github.com/max8hine/one-connector/releases/download/v0.1.0/one-connector-client-0.1.0.tgz
+```
+
+Use `@one-connector/client` to skip hand-rolling SSE parsing, reconnect-to-poll fallback, and Worker proxying:
 
 ```ts
 import { OneConnectorClient, createOneConnectorProxyHandler } from "@one-connector/client";

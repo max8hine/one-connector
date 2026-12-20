@@ -1,17 +1,34 @@
 {
   "name": "@one-connector/client",
   "version": "0.1.0",
-  "private": true,
+  "description": "Zero-dependency TypeScript client SDK and Cloudflare Worker proxy helper for OneConnector.",
+  "homepage": "https://github.com/max8hine/one-connector#readme",
+  "bugs": "https://github.com/max8hine/one-connector/issues",
+  "license": "MIT",
+  "author": "maxshine",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/max8hine/one-connector.git",
+    "directory": "packages/client"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
   "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
   "exports": {
     ".": {
-      "types": "./src/index.ts",
-      "default": "./src/index.ts"
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
     }
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "build": "tsc --noEmit",
+    "build": "tsc -p tsconfig.build.json",
     "test": "vp test run"
   }
 }
