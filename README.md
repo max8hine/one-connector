@@ -333,8 +333,8 @@ Single-speaker, stateless OpenAI-compatible speech synthesis powered directly by
 
 - **Hardcoded server parameters** (client-supplied `model`, `response_format`, `stream_format`, `stream`, and `speed` are silently ignored so OpenAI SDK payloads work seamlessly):
   - `model`: `"gemini-3.8-flash-lite-tts"`
-  - `response_format`: `"mulaw"` (`audio/mulaw` upstream → `Content-Type: audio/basic` downstream)
-  - `stream_format`: `"audio"` (chunked raw μ-law binary stream with `Cache-Control: no-store`)
+  - `response_format`: `"wav"` (`audio/wav` upstream → `Content-Type: audio/wav` downstream)
+  - `stream_format`: `"audio"` (chunked binary WAV stream with `Cache-Control: no-store`)
 - **Request JSON body**:
   - `input` (string, required): Text to synthesize (max `TTS_MAX_INPUT_CHARS`, default `4096`, hard max `8192`). Inline vocal tags such as `<laugh>`, `<sigh>`, `<cough>`, `<breath>`, `<short pause>`, and `|mhm|` are passed through verbatim.
   - `voice` (string, optional, default `TTS_DEFAULT_VOICE` = `"Kore"`): Case-insensitive match against the 30 prebuilt Gemini TTS voices below or any alias defined in `TTS_VOICE_ALIAS_MAP`. Unknown voices return `400 invalid_voice`.

@@ -2540,7 +2540,7 @@ describe("Gemini TTS /v1/audio/speech integration", () => {
     }
   });
 
-  it("streams raw mulaw audio, strips client overrides, preserves vocal tags, and logs metadata", async () => {
+  it("streams wav audio, strips client overrides, preserves vocal tags, and logs metadata", async () => {
     const chunkA = Uint8Array.from([0x7f, 0x80, 0x81, 0x82]);
     const chunkB = Uint8Array.from([0xfe, 0xff, 0x00]);
 

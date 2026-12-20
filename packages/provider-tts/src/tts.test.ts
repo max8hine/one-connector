@@ -65,7 +65,7 @@ describe("voices and style helpers", () => {
 });
 
 describe("buildGeminiTtsRequest", () => {
-  it("builds a stateless streaming mulaw request with inline vocal tags preserved", () => {
+  it("builds a stateless streaming wav request with inline vocal tags preserved", () => {
     const text = "Hey there! <laugh> That was wild <sigh> |mhm|";
     const req = buildGeminiTtsRequest({
       text,
@@ -171,7 +171,7 @@ describe("geminiTtsProviderDriver", () => {
                 index: 0,
                 delta: {
                   type: "audio",
-                  mime_type: "audio/mulaw",
+                  mime_type: "audio/wav",
                   data: Buffer.from(chunk1).toString("base64"),
                 },
               },
@@ -188,7 +188,7 @@ describe("geminiTtsProviderDriver", () => {
                 index: 0,
                 delta: {
                   type: "audio",
-                  mime_type: "audio/mulaw",
+                  mime_type: "audio/wav",
                   data: Buffer.from(chunk2).toString("base64"),
                 },
               },

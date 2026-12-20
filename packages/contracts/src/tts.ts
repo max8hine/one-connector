@@ -1,9 +1,9 @@
 import { z } from "zod";
 
 export const TTS_MODEL = "gemini-3.8-flash-lite-tts";
-export const TTS_RESPONSE_FORMAT = "mulaw";
-export const TTS_UPSTREAM_MIME_TYPE = "audio/mulaw";
-export const TTS_CONTENT_TYPE = "audio/basic";
+export const TTS_RESPONSE_FORMAT = "wav";
+export const TTS_UPSTREAM_MIME_TYPE = "audio/wav";
+export const TTS_CONTENT_TYPE = "audio/wav";
 export const TTS_STREAM_FORMAT = "audio";
 export const TTS_DEFAULT_VOICE = "Kore";
 export const TTS_MAX_INPUT_CHARS = 4_096;
