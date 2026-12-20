@@ -48,7 +48,7 @@ Maximum HTTP body size is **16 KB** (`413 request_too_large` if exceeded).
 **Silently ignored OpenAI fields**: `model`, `response_format`, `stream_format`, `stream`, and `speed` are accepted and stripped so standard OpenAI SDK clients work without failing validation. The server always enforces:
 
 - `model`: `"gemini-3.8-flash-lite-tts"`
-- `response_format`: `"wav"` (`audio/wav` upstream → `Content-Type: audio/wav` downstream)
+- `response_format`: `"wav"` (requests clean `audio/l16` 24 kHz 16-bit mono LE PCM upstream and prepends a single 44-byte streaming WAV header downstream — avoids Gemini's embedded `C2PA` metadata chunk in streamed `audio/wav`)
 - `stream_format`: `"audio"` (chunked raw binary stream)
 
 ### Inline Vocal Tags
@@ -64,7 +64,7 @@ Include these directly inside `input`; they are forwarded untouched to Gemini TT
 - `Content-Type: audio/wav`
 - `Cache-Control: no-store`
 - `X-Request-Id: <requestId>`
-- Body: **chunked binary WAV audio stream** forwarded directly from Gemini (`audio/wav`). Note: on streamed responses, confirm with a live capture whether your target decoder handles streaming WAV headers (some strict decoders expect finalized RIFF sizes only after buffering the full stream).
+- Body: **chunked binary WAV audio stream** (one clean 44-byte RIFF/WAVE header for 24 kHz, 16-bit mono LE PCM with `0xFFFFFFFF` streaming lengths, followed by continuous PCM frames — zero embedded `C2PA` metadata). Note: some strict decoders expect finalized RIFF sizes after buffering the full stream, though browsers, `afinfo`/`afplay`, and streaming players handle it directly.
 - Stateless: no audio is cached server-side, and `store: false` is sent to Gemini.
 
 ### Pre-Header Error Buffering

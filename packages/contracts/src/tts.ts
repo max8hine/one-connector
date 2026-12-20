@@ -2,7 +2,7 @@ import { z } from "zod";
 
 export const TTS_MODEL = "gemini-3.8-flash-lite-tts";
 export const TTS_RESPONSE_FORMAT = "wav";
-export const TTS_UPSTREAM_MIME_TYPE = "audio/wav";
+export const TTS_UPSTREAM_MIME_TYPE = "audio/l16";
 export const TTS_CONTENT_TYPE = "audio/wav";
 export const TTS_STREAM_FORMAT = "audio";
 export const TTS_DEFAULT_VOICE = "Kore";

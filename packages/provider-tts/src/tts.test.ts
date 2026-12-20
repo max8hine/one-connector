@@ -11,6 +11,7 @@ import {
   buildGeminiTtsRequest,
   buildTtsStyle,
   createGeminiTtsProviderDriver,
+  createStreamingWavHeader,
   resolveTtsVoice,
   type GeminiTtsCreateParams,
   type GeminiTtsRequestOptions,
@@ -152,12 +153,14 @@ describe("geminiTtsProviderDriver", () => {
     expect(missingSnap.detail).toContain("GEMINI_API_KEY");
   });
 
-  it("decodes streamed base64 audio chunks and emits done with usage", async () => {
+  it("decodes streamed audio/l16 chunks into a single continuous WAV stream and emits done with usage", async () => {
     let capturedParams: GeminiTtsCreateParams | undefined;
     let capturedOptions: GeminiTtsRequestOptions | undefined;
 
+    // Deliberately split a 16-bit PCM sample across chunk1 and chunk2.
     const chunk1 = Uint8Array.from([0x7f, 0x80, 0x81]);
-    const chunk2 = Uint8Array.from([0xff, 0x00]);
+    const chunk2 = Uint8Array.from([0x82, 0xfe, 0xff]);
+    const expectedHeader = createStreamingWavHeader({ sampleRate: 24_000, channels: 1 });
 
     const driver = createGeminiTtsProviderDriver({
       clientFactory: () => ({
@@ -171,7 +174,9 @@ describe("geminiTtsProviderDriver", () => {
                 index: 0,
                 delta: {
                   type: "audio",
-                  mime_type: "audio/wav",
+                  mime_type: "audio/l16",
+                  sample_rate: 24_000,
+                  channels: 1,
                   data: Buffer.from(chunk1).toString("base64"),
                 },
               },
@@ -188,7 +193,9 @@ describe("geminiTtsProviderDriver", () => {
                 index: 0,
                 delta: {
                   type: "audio",
-                  mime_type: "audio/wav",
+                  mime_type: "audio/l16",
+                  sample_rate: 24_000,
+                  channels: 1,
                   data: Buffer.from(chunk2).toString("base64"),
                 },
               },
@@ -229,9 +236,21 @@ describe("geminiTtsProviderDriver", () => {
     expect(capturedParams?.model).toBe(TTS_MODEL);
     expect(capturedOptions?.signal).toBe(ac.signal);
     expect(capturedOptions?.timeout_ms).toBe(12_000);
+    expect(expectedHeader.byteLength).toBe(44);
+    expect(Buffer.from(expectedHeader).subarray(0, 4).toString("ascii")).toBe("RIFF");
+    expect(Buffer.from(expectedHeader).subarray(8, 12).toString("ascii")).toBe("WAVE");
+    expect(Buffer.from(expectedHeader).readUInt32LE(24)).toBe(24_000);
+    expect(Buffer.from(expectedHeader).readUInt16LE(22)).toBe(1);
+    expect(Buffer.from(expectedHeader).readUInt16LE(34)).toBe(16);
     expect(events).toEqual([
-      { type: "audio", chunk: chunk1 },
-      { type: "audio", chunk: chunk2 },
+      {
+        type: "audio",
+        chunk: Uint8Array.from([...expectedHeader, 0x7f, 0x80]),
+      },
+      {
+        type: "audio",
+        chunk: Uint8Array.from([0x81, 0x82, 0xfe, 0xff]),
+      },
       { type: "done", usage: { inputTokens: 18, outputTokens: 42 } },
     ]);
   });

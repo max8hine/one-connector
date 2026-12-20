@@ -54,6 +54,47 @@ export interface GeminiTtsClient {
 
 export type GeminiTtsClientFactory = (config: GeminiTtsDriverConfig) => GeminiTtsClient;
 
+export const TTS_DEFAULT_SAMPLE_RATE = 24_000;
+export const TTS_DEFAULT_CHANNELS = 1;
+const TTS_BITS_PER_SAMPLE = 16;
+const WAV_HEADER_BYTES = 44;
+const WAV_STREAMING_SIZE = 0xffffffff;
+
+/**
+ * Builds a 44-byte RIFF/WAVE PCM header with streaming (`0xFFFFFFFF`) chunk
+ * sizes so raw little-endian `audio/l16` deltas from Gemini can be streamed
+ * downstream as a single continuous `audio/wav` stream without embedded C2PA
+ * metadata chunks.
+ */
+export function createStreamingWavHeader(options?: {
+  readonly sampleRate?: number;
+  readonly channels?: number;
+}): Uint8Array {
+  const sampleRate =
+    options?.sampleRate && options.sampleRate > 0 ? options.sampleRate : TTS_DEFAULT_SAMPLE_RATE;
+  const channels =
+    options?.channels && options.channels > 0 ? options.channels : TTS_DEFAULT_CHANNELS;
+  const bytesPerSample = TTS_BITS_PER_SAMPLE / 8;
+  const blockAlign = channels * bytesPerSample;
+  const byteRate = sampleRate * blockAlign;
+
+  const buffer = Buffer.alloc(WAV_HEADER_BYTES);
+  buffer.write("RIFF", 0, "ascii");
+  buffer.writeUInt32LE(WAV_STREAMING_SIZE, 4);
+  buffer.write("WAVE", 8, "ascii");
+  buffer.write("fmt ", 12, "ascii");
+  buffer.writeUInt32LE(16, 16);
+  buffer.writeUInt16LE(1, 20);
+  buffer.writeUInt16LE(channels, 22);
+  buffer.writeUInt32LE(sampleRate, 24);
+  buffer.writeUInt32LE(byteRate, 28);
+  buffer.writeUInt16LE(blockAlign, 32);
+  buffer.writeUInt16LE(TTS_BITS_PER_SAMPLE, 34);
+  buffer.write("data", 36, "ascii");
+  buffer.writeUInt32LE(WAV_STREAMING_SIZE, 40);
+  return Uint8Array.from(buffer);
+}
+
 export function buildGeminiTtsRequest(input: ProviderTtsInput): GeminiTtsCreateParams {
   const style = input.style?.trim();
   return {
@@ -241,6 +282,9 @@ class GeminiTtsProviderInstance implements ProviderInstance {
 
     const request = buildGeminiTtsRequest(input);
     let usage: Usage | undefined;
+    let headerEmitted = false;
+    let pendingPcm = Buffer.alloc(0);
+    let frameBytes = TTS_DEFAULT_CHANNELS * (TTS_BITS_PER_SAMPLE / 8);
 
     try {
       const client = this.#clientFactory({ ...this.#config, apiKey });
@@ -262,10 +306,46 @@ class GeminiTtsProviderInstance implements ProviderInstance {
         if (event.event_type === "step.delta") {
           const delta = event.delta;
           if (delta.type === "audio" && typeof delta.data === "string" && delta.data.length > 0) {
-            yield {
-              type: "audio",
-              chunk: Uint8Array.from(Buffer.from(delta.data, "base64")),
-            };
+            const rawChunk = Buffer.from(delta.data, "base64");
+            const combined =
+              pendingPcm.length > 0 ? Buffer.concat([pendingPcm, rawChunk]) : rawChunk;
+
+            if (!headerEmitted) {
+              const sampleRate =
+                typeof delta.sample_rate === "number" && delta.sample_rate > 0
+                  ? delta.sample_rate
+                  : TTS_DEFAULT_SAMPLE_RATE;
+              const channels =
+                typeof delta.channels === "number" && delta.channels > 0
+                  ? delta.channels
+                  : TTS_DEFAULT_CHANNELS;
+              frameBytes = channels * (TTS_BITS_PER_SAMPLE / 8);
+              const alignedLength = combined.length - (combined.length % frameBytes);
+              if (alignedLength === 0) {
+                pendingPcm = Buffer.from(combined);
+                continue;
+              }
+              const header = createStreamingWavHeader({ sampleRate, channels });
+              const pcmSlice = combined.subarray(0, alignedLength);
+              pendingPcm = Buffer.from(combined.subarray(alignedLength));
+              headerEmitted = true;
+              yield {
+                type: "audio",
+                chunk: Uint8Array.from(Buffer.concat([header, pcmSlice])),
+              };
+            } else {
+              const alignedLength = combined.length - (combined.length % frameBytes);
+              if (alignedLength === 0) {
+                pendingPcm = Buffer.from(combined);
+                continue;
+              }
+              const pcmSlice = combined.subarray(0, alignedLength);
+              pendingPcm = Buffer.from(combined.subarray(alignedLength));
+              yield {
+                type: "audio",
+                chunk: Uint8Array.from(pcmSlice),
+              };
+            }
           }
           continue;
         }
