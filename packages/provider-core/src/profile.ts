@@ -3,6 +3,7 @@ import path from "node:path";
 
 export interface ResolvedProfile {
   readonly dir: string;
+  readonly profileName: string;
   readonly agentsPath?: string;
   readonly settingsPath?: string;
   readonly allowSystemContext: boolean;
@@ -15,6 +16,19 @@ export class ProfileNotFoundError extends Error {
   }
 }
 
+function buildResolvedProfile(resolvedDir: string, profileName: string): ResolvedProfile {
+  const agentsCandidate = path.join(resolvedDir, "AGENTS.md");
+  const settingsCandidate = path.join(resolvedDir, "agy-settings.json");
+
+  return {
+    dir: resolvedDir,
+    profileName,
+    agentsPath: fs.existsSync(agentsCandidate) ? agentsCandidate : undefined,
+    settingsPath: fs.existsSync(settingsCandidate) ? settingsCandidate : undefined,
+    allowSystemContext: false,
+  };
+}
+
 /**
  * Resolves the single global profile directory enforced across all projects.
  */
@@ -25,13 +39,48 @@ export function resolveGlobalProfile(profileDir: string): ResolvedProfile {
     throw new ProfileNotFoundError(`Global profile directory not found: ${resolvedDir}`);
   }
 
-  const agentsCandidate = path.join(resolvedDir, "AGENTS.md");
-  const settingsCandidate = path.join(resolvedDir, "agy-settings.json");
+  return buildResolvedProfile(resolvedDir, "global");
+}
 
+/**
+ * Resolves an optional per-source profile subdirectory strictly confined inside
+ * `profilesDir`, falling back to the global profile when unmapped.
+ * Settings files (`agy-settings.json`) always inherit from the global profile if
+ * omitted in the source directory so locked-down tool permissions are preserved.
+ */
+export function resolveSourceProfile(
+  profilesDir: string,
+  sourceId: string,
+  sourceProfileMap?: Readonly<Record<string, string>>,
+): ResolvedProfile {
+  const globalProfile = resolveGlobalProfile(profilesDir);
+  const mappedSubdir =
+    sourceProfileMap && Object.hasOwn(sourceProfileMap, sourceId)
+      ? sourceProfileMap[sourceId]
+      : undefined;
+
+  if (!mappedSubdir) {
+    return globalProfile;
+  }
+
+  const normalized = path.normalize(mappedSubdir).trim();
+  const resolvedCandidate = path.resolve(globalProfile.dir, normalized);
+  const relative = path.relative(globalProfile.dir, resolvedCandidate);
+  if (relative.startsWith("..") || path.isAbsolute(relative)) {
+    throw new ProfileNotFoundError(
+      `Invalid profile mapping for source "${sourceId}": escapes profiles directory`,
+    );
+  }
+
+  if (!fs.existsSync(resolvedCandidate) || !fs.statSync(resolvedCandidate).isDirectory()) {
+    throw new ProfileNotFoundError(
+      `Mapped profile directory not found for source "${sourceId}": ${normalized}`,
+    );
+  }
+
+  const resolved = buildResolvedProfile(resolvedCandidate, normalized);
   return {
-    dir: resolvedDir,
-    agentsPath: fs.existsSync(agentsCandidate) ? agentsCandidate : undefined,
-    settingsPath: fs.existsSync(settingsCandidate) ? settingsCandidate : undefined,
-    allowSystemContext: false,
+    ...resolved,
+    settingsPath: globalProfile.settingsPath,
   };
 }

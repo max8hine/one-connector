@@ -2,14 +2,18 @@ import type {
   AdminEvent,
   AdminSecurityResponse,
   AdminStatusResponse,
+  AlertsStatusResponse,
+  EffectiveConfigResponse,
   LiveJobSnapshot,
   ProviderStatusSnapshot,
   RequestLogRow,
   RequestStatus,
   SecurityState,
+  SessionDetailResponse,
   SessionSummary,
   StreamEvent,
   SummaryMetricsResponse,
+  TimeSeriesResponse,
 } from "@one-connector/contracts";
 
 async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
@@ -52,6 +56,37 @@ export function deleteSession(sessionId: string): Promise<{ ok: boolean; session
   return fetchJson(`/admin/sessions/${encodeURIComponent(sessionId)}`, {
     method: "DELETE",
   });
+}
+
+export function getSessionDetail(sessionId: string): Promise<SessionDetailResponse> {
+  return fetchJson<SessionDetailResponse>(`/admin/sessions/${encodeURIComponent(sessionId)}`);
+}
+
+export function getTimeSeries(params: {
+  window: "24h" | "7d";
+  source?: string;
+  hideLocal?: boolean;
+}): Promise<TimeSeriesResponse> {
+  const qs = new URLSearchParams({ window: params.window });
+  if (params.source) qs.set("source", params.source);
+  if (params.hideLocal) qs.set("hideLocal", "true");
+  return fetchJson<TimeSeriesResponse>(`/admin/timeseries?${qs.toString()}`);
+}
+
+export function getEffectiveConfig(): Promise<EffectiveConfigResponse> {
+  return fetchJson<EffectiveConfigResponse>("/admin/config");
+}
+
+export function getAlertsStatus(): Promise<AlertsStatusResponse> {
+  return fetchJson<AlertsStatusResponse>("/admin/alerts/status");
+}
+
+export function sendTestAlert(): Promise<{
+  ok: boolean;
+  reason?: string;
+  status: AlertsStatusResponse;
+}> {
+  return fetchJson("/admin/alerts/test", { method: "POST" });
 }
 
 export function getLogs(params: {

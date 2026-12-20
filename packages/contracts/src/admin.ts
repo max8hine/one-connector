@@ -187,3 +187,101 @@ export const AdminEventSchema = z.discriminatedUnion("type", [
 ]);
 
 export type AdminEvent = z.infer<typeof AdminEventSchema>;
+
+export const TimeSeriesBucketSchema = z.object({
+  bucket: z.string(),
+  totalRequests: z.number().int().nonnegative(),
+  successCount: z.number().int().nonnegative(),
+  errorCount: z.number().int().nonnegative(),
+  busyCount: z.number().int().nonnegative(),
+  abortedCount: z.number().int().nonnegative(),
+  blockedCount: z.number().int().nonnegative(),
+  inputTokens: z.number().int().nonnegative(),
+  outputTokens: z.number().int().nonnegative(),
+  medianLatencyMs: z.number().nonnegative().nullable(),
+  p95LatencyMs: z.number().nonnegative().nullable(),
+});
+
+export type TimeSeriesBucket = z.infer<typeof TimeSeriesBucketSchema>;
+
+export const TimeSeriesResponseSchema = z.object({
+  window: z.enum(["24h", "7d"]),
+  granularity: z.enum(["hour", "day"]),
+  buckets: z.array(TimeSeriesBucketSchema),
+});
+
+export type TimeSeriesResponse = z.infer<typeof TimeSeriesResponseSchema>;
+
+export const SourcePolicySummarySchema = z.object({
+  sourceId: z.string(),
+  profile: z.string(),
+  agyModel: z.string().nullable(),
+  claudeModel: z.string().nullable(),
+  userRateLimitMax: z.number().int().positive(),
+  sourceFallbackRateLimitMax: z.number().int().positive(),
+});
+
+export type SourcePolicySummary = z.infer<typeof SourcePolicySummarySchema>;
+
+export const EffectiveConfigResponseSchema = z.object({
+  tunnelPort: z.number().int().positive(),
+  adminPort: z.number().int().positive(),
+  maxConcurrentJobs: z.number().int().positive(),
+  defaultTurnTimeoutMs: z.number().int().positive(),
+  maxOutputChars: z.number().int().positive(),
+  logRetentionDays: z.number().int().positive(),
+  sessionTtlDays: z.number().int().positive(),
+  maxSessionsPerUser: z.number().int().nonnegative(),
+  enableMockProvider: z.boolean(),
+  enableClaudeProvider: z.boolean(),
+  auth: z.object({
+    localApiKeySet: z.boolean(),
+    tunnelApiKeySet: z.boolean(),
+    cfAccessConfigured: z.boolean(),
+    cfAccessTeamDomain: z.string().nullable(),
+  }),
+  antigravity: z.object({
+    defaultModel: z.string().nullable(),
+    allowedModels: z.array(z.string()).nullable(),
+    effort: z.string().nullable(),
+    isolatedHome: z.boolean(),
+  }),
+  claude: z.object({
+    enabled: z.boolean(),
+    defaultModel: z.string().nullable(),
+    allowedModels: z.array(z.string()).nullable(),
+    isolatedHome: z.boolean(),
+  }),
+  rateLimits: z.object({
+    userRateLimitMax: z.number().int().positive(),
+    userRateLimitWindowMs: z.number().int().positive(),
+    sourceFallbackRateLimitMax: z.number().int().positive(),
+    globalRateLimitMax: z.number().int().positive(),
+    globalRateLimitWindowMs: z.number().int().positive(),
+    unsafePromptTripThreshold: z.number().int().positive(),
+    authFailTripThreshold: z.number().int().positive(),
+    sessionHijackTripThreshold: z.number().int().positive(),
+    providerErrorTripThreshold: z.number().int().positive(),
+    outputLimitTripThreshold: z.number().int().positive(),
+  }),
+  sources: z.array(SourcePolicySummarySchema),
+  alertsConfigured: z.boolean(),
+});
+
+export type EffectiveConfigResponse = z.infer<typeof EffectiveConfigResponseSchema>;
+
+export const AlertChannelFormatSchema = z.enum(["generic", "discord", "slack", "telegram"]);
+export type AlertChannelFormat = z.infer<typeof AlertChannelFormatSchema>;
+
+export const AlertsStatusResponseSchema = z.object({
+  enabled: z.boolean(),
+  format: AlertChannelFormatSchema.nullable(),
+  webhookHost: z.string().nullable(),
+  cooldownMs: z.number().int().nonnegative(),
+  sentCount: z.number().int().nonnegative(),
+  failedCount: z.number().int().nonnegative(),
+  lastSentAt: z.string().nullable(),
+  lastError: z.string().nullable(),
+});
+
+export type AlertsStatusResponse = z.infer<typeof AlertsStatusResponseSchema>;

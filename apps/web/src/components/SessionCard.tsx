@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Check, Copy, Shield, Terminal, Trash2 } from "lucide-react";
+import { Check, Copy, MessageSquareText, Shield, Terminal, Trash2 } from "lucide-react";
 import type { SessionSummary } from "@one-connector/contracts";
 import { formatRelativeTime, formatTokens } from "../format";
 import { getStatusSurface } from "./statusStyles";
@@ -12,6 +12,7 @@ interface SessionCardProps {
   isDeleting: boolean;
   nowMs: number;
   onSelect: () => void;
+  onViewTranscript: () => void;
   onResume: () => void;
   onRequestDelete: () => void;
   onConfirmDelete: () => void;
@@ -26,6 +27,7 @@ export function SessionCard({
   isDeleting,
   nowMs,
   onSelect,
+  onViewTranscript,
   onResume,
   onRequestDelete,
   onConfirmDelete,
@@ -180,6 +182,19 @@ export function SessionCard({
                 <span>{copiedField === "thread" ? "Copied" : "Thread ID"}</span>
               </button>
             )}
+
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onViewTranscript();
+              }}
+              title="Open full conversation transcript"
+              className="inline-flex items-center gap-1 rounded-md border border-emerald-200/90 bg-white/85 px-2 py-0.5 text-[11px] font-medium text-emerald-700 transition hover:border-emerald-300 hover:bg-emerald-50"
+            >
+              <MessageSquareText className="h-3 w-3" />
+              <span>Transcript</span>
+            </button>
 
             <button
               type="button"

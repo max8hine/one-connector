@@ -2,8 +2,10 @@ import fs from "node:fs";
 import path from "node:path";
 import { serve } from "@hono/node-server";
 import { antigravityProviderDriver } from "@one-connector/provider-antigravity";
+import { claudeCodeProviderDriver } from "@one-connector/provider-claude-code";
 import { ProviderRegistry, mockProviderDriver } from "@one-connector/provider-core";
 import { createAdminApp } from "./adminServer.ts";
+import { AlertService } from "./alerting.ts";
 import { AuthService } from "./auth.ts";
 import { loadConfig } from "./config.ts";
 import { ConnectorDatabase } from "./db.ts";
@@ -46,6 +48,26 @@ async function main() {
     },
   });
 
+  if (config.enableClaudeProvider) {
+    if (config.claudeHome) {
+      fs.mkdirSync(config.claudeHome, { recursive: true });
+      console.log(`[one-connector] Using isolated CLAUDE_HOME at ${config.claudeHome}`);
+    }
+    registry.registerDriver(claudeCodeProviderDriver);
+    registry.registerInstance({
+      instanceId: "claude-code",
+      driverKind: "claude-code",
+      timeoutMs: config.defaultTurnTimeoutMs,
+      envOverrides: config.claudeHome ? { HOME: config.claudeHome } : undefined,
+      defaultModel: config.claudeDefaultModel,
+      config: {
+        binaryPath: config.claudeBinaryPath,
+        defaultModel: config.claudeDefaultModel,
+        extraArgs: [],
+      },
+    });
+  }
+
   if (config.enableMockProvider) {
     registry.registerDriver(mockProviderDriver);
     registry.registerInstance({
@@ -65,6 +87,20 @@ async function main() {
   const jobManager = new JobManager({
     maxConcurrentJobs: config.maxConcurrentJobs,
   });
+
+  const alertService = new AlertService({
+    config: config.alerts,
+  });
+  const detachAlerts = alertService.attachJobManager(jobManager);
+  for (const snapshot of registry.getCachedSnapshots()) {
+    void alertService.notifyProviderStatus(snapshot);
+  }
+  if (alertService.enabled) {
+    const status = alertService.getStatus();
+    console.log(
+      `[one-connector] Alerting   enabled (${status.format} -> ${status.webhookHost ?? "webhook"})`,
+    );
+  }
 
   const pruneTimer = setInterval(() => {
     const expired = db.pruneExpired(
@@ -108,6 +144,7 @@ async function main() {
     registry,
     jobManager,
     securityGuard,
+    alertService,
     startedAtMs,
   });
 
@@ -150,6 +187,7 @@ async function main() {
   const shutdown = (signal: string) => {
     console.log(`[one-connector] Received ${signal}, shutting down...`);
     clearInterval(pruneTimer);
+    detachAlerts();
     jobManager.shutdown();
     tunnelServer.close();
     adminServer.close();

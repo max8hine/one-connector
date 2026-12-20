@@ -18,18 +18,18 @@ Built with **TypeScript**, **Hono**, **Zod**, **Node `node:sqlite`**, and **Vite
 - [Integration Guide](#integration-guide)
 - [Running Locally](#running-locally)
 - [HTTP / SSE Wire Contract](#http--sse-wire-contract)
-- [TypeScript Client Example](#typescript-client-example)
-- [Global Profile](#global-profile)
+- [TypeScript SDK & OpenAI Examples](#typescript-sdk--openai-examples)
+- [Global Profile & Per-Source Policies](#global-profile--per-source-policies)
 - [Cloudflare Tunnel & Zero Trust Setup](#cloudflare-tunnel--zero-trust-setup)
 - [License](#license)
 
 ## Supported Agents
 
-| Agent                       | Provider ID   | Status             | Notes                                                                           |
-| --------------------------- | ------------- | ------------------ | ------------------------------------------------------------------------------- |
-| **Antigravity CLI (`agy`)** | `antigravity` | ✅ Supported       | Unmodified `agy -p` NDJSON streaming, `--sandbox`, `--settings`, session resume |
-| **Claude Code (`claude`)**  | `claude-code` | 🚧 Planned         | Driver seam ready in `@one-connector/provider-core`                             |
-| **Mock Driver (dev/test)**  | `mock`        | ✅ Supported (dev) | Deterministic offline streaming (`ENABLE_MOCK_PROVIDER=true`)                   |
+| Agent                       | Provider ID   | Status             | Notes                                                                                             |
+| --------------------------- | ------------- | ------------------ | ------------------------------------------------------------------------------------------------- |
+| **Antigravity CLI (`agy`)** | `antigravity` | ✅ Supported       | Unmodified `agy -p` NDJSON streaming, `--sandbox`, `--settings`, session resume                   |
+| **Claude Code (`claude`)**  | `claude-code` | ✅ Supported       | Unmodified `claude -p` NDJSON streaming (`ENABLE_CLAUDE_PROVIDER=true`), `--tools ""`, `--resume` |
+| **Mock Driver (dev/test)**  | `mock`        | ✅ Supported (dev) | Deterministic offline streaming (`ENABLE_MOCK_PROVIDER=true`)                                     |
 
 ### Antigravity Terms of Service Alignment
 
@@ -44,30 +44,33 @@ Built with **TypeScript**, **Hono**, **Zod**, **Node `node:sqlite`**, and **Vite
 Running an AI CLI on your own machine behind Cloudflare Tunnel lets edge Workers or static sites stream responses without managing GPU servers or third-party proxy fees—but exposing a local CLI directly is risky. `OneConnector` adds the thin safety and observability layer in between:
 
 - **Dual-Port Isolation (Loopback Only):**
-  - `127.0.0.1:4310` (**Tunnel API**) — mapped to Cloudflare Tunnel (`/health`, `/v1/chat/stream`, `/v1/sessions/:sessionId`).
-  - `127.0.0.1:4311` (**Admin API**) — local-only (`/admin/summary`, `/admin/logs`, `/admin/sessions`, `/admin/jobs`, `/admin/events`, `/admin/playground/stream`), never exposed through the tunnel.
+  - `127.0.0.1:4310` (**Tunnel API**) — mapped to Cloudflare Tunnel (`/health`, `/v1/chat/stream`, `/v1/chat/completions`, `/v1/models`, `/v1/sessions`, `/v1/sessions/:sessionId`).
+  - `127.0.0.1:4311` (**Admin API**) — local-only (`/admin/summary`, `/admin/timeseries`, `/admin/config`, `/admin/alerts/*`, `/admin/logs`, `/admin/sessions`, `/admin/jobs`, `/admin/events`, `/admin/playground/stream`), never exposed through the tunnel.
 - **Fail-Closed Zero Trust Auth:** Verifies `Cf-Access-Jwt-Assertion` signatures via Cloudflare Access JWKS (`jose`) and maps Service Token `common_name` values to caller labels (`SOURCE_MAP`)—never falling back to local Bearer keys when an Access header is present.
-- **Global Profile & Subprocess Sandboxing:**
-  - A single global profile in `profiles/` (`AGENTS.md` + locked-down `agy-settings.json`) is enforced across all client apps—callers cannot override or select another profile.
+- **Profile Isolation & Subprocess Sandboxing:**
+  - A single global profile in `profiles/` (`AGENTS.md` + locked-down `agy-settings.json`) is enforced by default, with optional server-side per-source overrides via `SOURCE_PROFILE_MAP` (never client-selectable).
   - Child processes receive only an allowlisted environment (`PATH`, `HOME`, explicit overrides)—host secrets never bleed into CLI subprocesses.
   - Untrusted user prompts are fenced in `<user_input>...</user_input>` with literal delimiter tags escaped.
-- **Pluggable Provider Seam:** `ProviderDriver` / `ProviderInstance` separation in `@one-connector/provider-core` lets new CLI or ACP drivers drop in without touching server routing. Includes a dev-only `mock` driver (`ENABLE_MOCK_PROVIDER=true`).
-- **Process Lifecycle & SQLite Observability:** Concurrency semaphore (`429 BUSY`), early-stop `AbortController` cancellation with POSIX process-group cleanup (`SIGINT` → `SIGKILL`), 15s SSE keepalive heartbeats, and `node:sqlite` WAL request logs + scoped session mapping.
+- **Pluggable Provider Seam & Dual Wire Protocols:** `ProviderDriver` / `ProviderInstance` separation in `@one-connector/provider-core` supports `antigravity`, `claude-code`, and dev `mock` drivers across both native `/v1/chat/stream` and OpenAI-compatible `/v1/chat/completions`.
+- **Observability, Dashboard & Out-of-Band Alerts:** Concurrency semaphore (`429 BUSY`), early-stop `AbortController` cancellation with POSIX process-group cleanup (`SIGINT` → `SIGKILL`), 15s SSE keepalive heartbeats, `node:sqlite` WAL logs + time-series metrics, live transcript viewer, and optional Discord/Slack/Telegram/JSON webhook alerts (`ALERT_WEBHOOK_URL`).
 
 ## Architecture
 
 ### Package Dependency Graph
 
 ```text
-packages/contracts             Zod wire & admin schemas (browser-safe)
+packages/contracts             Zod wire & admin schemas (browser-safe, includes OpenAI, timeseries, config, alerts)
         ▲
-packages/provider-core         ProviderDriver/Instance, Registry, env allowlist, prompt fence, process guard, mock driver
+packages/provider-core         ProviderDriver/Instance, Registry, env allowlist, prompt fence, subprocess helpers, mock driver
         ▲
 packages/provider-antigravity  Antigravity (`agy`) CLI driver, NDJSON stream parser, cache cleanup, doctor script
+packages/provider-claude-code  Claude Code (`claude`) CLI driver, NDJSON stream parser, locked tool flags, doctor script
         ▲
-apps/connector                 Dual-port Hono server (:4310 Tunnel API, :4311 Admin API), SecurityGuard, fail-closed auth, node:sqlite WAL
+packages/client                Zero-dependency TypeScript SDK (`OneConnectorClient`, SSE parser, reconnect polling, Worker proxy)
         ▲
-apps/web                       Vite + React live monitoring dashboard (served on 127.0.0.1:4311 only)
+apps/connector                 Dual-port Hono server (:4310 Tunnel API, :4311 Admin API), OpenAI adapter, AlertService, SourcePolicy, SQLite WAL
+        ▲
+apps/web                       Vite + React live monitoring dashboard (transcript drawer, time-series charts, config & alerts panel)
 ```
 
 ### Turn Lifecycle & Reconnect Sync
@@ -123,16 +126,17 @@ Key lifecycle invariants:
 
 Because `OneConnector` bridges internet-facing apps to local AI CLIs on your host machine, every layer is designed fail-closed:
 
-| Layer                           | Measure                                                                                  | How It Protects the Host                                                                                                                                                                                                                                                                                                                                                |
-| ------------------------------- | ---------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Network Isolation**           | Dual-port loopback binding (`127.0.0.1` only)                                            | Port `4310` (Tunnel API) is the only port exposed via Cloudflare Tunnel; port `4311` (Admin Dashboard & Playground) is unreachable from the internet.                                                                                                                                                                                                                   |
-| **Zero-Trust Auth**             | Fail-closed Cloudflare Access JWT (`jose` JWKS) + constant-time Bearer                   | When `Cf-Access-Jwt-Assertion` is present, signature, issuer, audience (`CF_ACCESS_AUD`), and `common_name` (`SOURCE_MAP`) must verify—never falling back to `LOCAL_API_KEY`. Stored tokens/client IDs are SHA-256 hashed.                                                                                                                                              |
-| **Subprocess Isolation**        | Allowlisted child `env` + optional `AGY_HOME` + locked CLI settings                      | Spawns CLIs with only `PATH`, `HOME` (or isolated `AGY_HOME=./data/agy-home` so personal skills/MCPs never load), and explicit overrides—never leaking `process.env` secrets. Uses `--sandbox`, `--disable-slash-commands`, and `agy-settings.json` denying all CLI actions (`read_file(*)`, `write_file(*)`, `read_url(*)`, `execute_url(*)`, `command(*)`, `mcp(*)`). |
-| **Session Scoping**             | Single enforced global profile + `(source_id, actor_key, provider)` lock                 | Rejects cross-source, cross-actor, or cross-provider `sessionId` resume attempts with `403` and logs hijack attempts.                                                                                                                                                                                                                                                   |
-| **Prompt & Payload Guard**      | `16 KB` body limit + `4,000`-char prompt cap + pattern inspection + `<user_input>` fence | Rejects injection/exfiltration patterns (`<\/user_input>`, instruction overrides, `.env`/`~/.ssh` probing, shell RCE payloads) with `400 UNSAFE_PROMPT`, escapes literal tags, and caps output chars per turn (`MAX_OUTPUT_CHARS`).                                                                                                                                     |
-| **Rate Limiting & Concurrency** | Per-actor sliding window + concurrency semaphore                                         | Limits each `X-End-User-Id` or HMAC-hashed `X-End-User-Ip` (`USER_RATE_LIMIT_MAX=20`/hr, raw IPs never stored) and caps concurrent CLI runs (`MAX_CONCURRENT_JOBS=2` → `429 BUSY`).                                                                                                                                                                                     |
-| **Latched Self-Cutoff**         | Automatic circuit breaker persisted in SQLite                                            | Trips on unsafe prompts, repeated auth failures, session hijack attempts, rate-limit floods, global velocity spikes, or consecutive provider errors—cancelling active tunnel jobs and blocking tunnel traffic (`503 CUTOFF`) until manually resumed on `127.0.0.1:4311`.                                                                                                |
-| **Model Pinning**               | `AGY_DEFAULT_MODEL` + `AGY_ALLOWED_MODELS` + `AGY_EFFORT`                                | External callers cannot override the model or effort in `/v1/chat/stream`; model allowlists and effort conflicts are validated at startup.                                                                                                                                                                                                                              |
+| Layer                           | Measure                                                                                  | How It Protects the Host                                                                                                                                                                                                                                                                                                                                                                |
+| ------------------------------- | ---------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Network Isolation**           | Dual-port loopback binding (`127.0.0.1` only)                                            | Port `4310` (Tunnel API) is the only port exposed via Cloudflare Tunnel; port `4311` (Admin Dashboard & Playground) is unreachable from the internet.                                                                                                                                                                                                                                   |
+| **Zero-Trust Auth**             | Fail-closed Cloudflare Access JWT (`jose` JWKS) + constant-time Bearer                   | When `Cf-Access-Jwt-Assertion` is present, signature, issuer, audience (`CF_ACCESS_AUD`), and `common_name` (`SOURCE_MAP`) must verify—never falling back to `LOCAL_API_KEY`. Stored tokens/client IDs are SHA-256 hashed.                                                                                                                                                              |
+| **Subprocess Isolation**        | Allowlisted child `env` + optional `AGY_HOME`/`CLAUDE_HOME` + locked CLI flags           | Spawns CLIs with only `PATH`, `HOME` (or isolated `AGY_HOME`/`CLAUDE_HOME` so personal skills/MCPs never load), and explicit overrides—never leaking `process.env` secrets. `agy` runs with `--sandbox`, `--disable-slash-commands`, and deny-all `agy-settings.json`; `claude` runs with `--tools ""`, `--strict-mcp-config`, `--setting-sources ""`, and `--permission-mode dontAsk`. |
+| **Session Scoping**             | Server-enforced profile + `(source_id, actor_key, provider)` lock                        | Rejects cross-source, cross-actor, or cross-provider `sessionId` resume attempts with `403` and logs hijack attempts.                                                                                                                                                                                                                                                                   |
+| **Prompt & Payload Guard**      | `16 KB` body limit + `4,000`-char prompt cap + pattern inspection + `<user_input>` fence | Rejects injection/exfiltration patterns (`<\/user_input>`, instruction overrides, `.env`/`~/.ssh` probing, shell RCE payloads) with `403 UNSAFE_PROMPT` (`unsafe_prompt` on OpenAI route), escapes literal tags, and caps output chars per turn (`MAX_OUTPUT_CHARS`).                                                                                                                   |
+| **Rate Limiting & Concurrency** | Per-actor sliding window + optional `SOURCE_RATE_LIMIT_MAP` + concurrency semaphore      | Limits each `X-End-User-Id` or HMAC-hashed `X-End-User-Ip` (`USER_RATE_LIMIT_MAX=20`/hr, raw IPs never stored), supports per-source overrides, and caps concurrent CLI runs (`MAX_CONCURRENT_JOBS=2` → `429 BUSY`).                                                                                                                                                                     |
+| **Latched Self-Cutoff**         | Automatic circuit breaker persisted in SQLite                                            | Trips on unsafe prompts, repeated auth failures, session hijack attempts, rate-limit floods, global velocity spikes, or consecutive provider errors—cancelling active tunnel jobs and blocking tunnel traffic (`503 CUTOFF`) until manually resumed on `127.0.0.1:4311`.                                                                                                                |
+| **Out-of-Band Alerts**          | Cooldown-deduplicated webhook notifications (`ALERT_WEBHOOK_URL`)                        | Sends immediate alerts to Discord, Slack, Telegram, or generic JSON endpoints on cutoff trips/resumes, auth-failure bursts, and provider outages—with a **Send Test Alert** button in the Config panel.                                                                                                                                                                                 |
+| **Model Pinning**               | `AGY_*` / `CLAUDE_*` allowlists + `SOURCE_MODEL_MAP` / `SOURCE_CLAUDE_MODEL_MAP`         | External callers cannot override the model or effort; unpinned models on `/v1/chat/completions` fail closed with `404 model_not_found`, and allowlist/effort conflicts are validated at startup.                                                                                                                                                                                        |
 
 ## Requirements
 
@@ -140,6 +144,7 @@ Because `OneConnector` bridges internet-facing apps to local AI CLIs on your hos
 - **pnpm** + **Vite+ (`vp`)**
 - **Cloudflare CLI (`cf`)** (`v1.1.0+`) for Tunnel & Zero Trust Access provisioning (`cf tunnels run` bundles managed `cloudflared`)
 - **Antigravity CLI (`agy`)** logged in (`agy login`, or `pnpm agy:login` when using isolated `AGY_HOME=./data/agy-home`)
+- _(Optional)_ **Claude Code CLI (`claude`)** logged in (`claude login`, set `ENABLE_CLAUDE_PROVIDER=true` in `.env`)
 
 ## Quick Start
 
@@ -168,16 +173,17 @@ Verify your workspace and local `agy` setup:
 vp check
 vp test run
 pnpm doctor:antigravity   # runs a live isolated turn against profiles/
+pnpm doctor:claude        # optional: verify Claude Code CLI when ENABLE_CLAUDE_PROVIDER=true
 ```
 
 ## Integration Guide
 
-> **Audience:** AI coding agents and engineers wiring a client application to `OneConnector`. Follow every step below; refer to [HTTP / SSE Wire Contract](#http--sse-wire-contract) for full payloads and [TypeScript Client Example](#typescript-client-example) for a reference implementation.
+> **Audience:** AI coding agents and engineers wiring a client application to `OneConnector`. Choose either the **native streaming API** (or zero-dep `@one-connector/client` SDK) or the **OpenAI-compatible endpoint** (`POST /v1/chat/completions`). Refer to [HTTP / SSE Wire Contract](#http--sse-wire-contract) and [TypeScript SDK & OpenAI Examples](#typescript-sdk--openai-examples) for full payloads.
 
 ### 1. Architecture & Security Boundary
 
-- **Proxy through your backend only:** Route all `OneConnector` calls through a server or edge Worker (e.g. `POST /api/ai`, `GET /api/ai/sessions/:sessionId`, `DELETE /api/ai/sessions/:sessionId`). Keep all credentials server-side; browser code must only talk to your app's own endpoints.
-- **Global profile & model pinning:** `OneConnector` enforces a single global `profiles/` configuration and pinned model server-side. Omit `profileId`, model overrides, and `systemContext` (rejected with `400` unless explicitly enabled).
+- **Proxy through your backend only:** Route all `OneConnector` calls through a server or edge Worker (e.g. `POST /api/ai`, `GET /api/ai/sessions`, `GET /api/ai/sessions/:sessionId`, `DELETE /api/ai/sessions/:sessionId`). Keep all credentials server-side; browser code must only talk to your app's own endpoints.
+- **Server-enforced profile & model pinning:** `OneConnector` enforces `profiles/` (or an explicit server-side `SOURCE_PROFILE_MAP` entry) and pinned models server-side. Omit `profileId`, arbitrary model overrides, and `systemContext` / `system` messages (rejected with `400`).
 
 ### 2. Environment & Authentication
 
@@ -212,12 +218,16 @@ Send these headers on every call (`POST`, `GET`, and `DELETE`):
      - `delta`: `{ type: "delta", text }` — append `text` to the active assistant message.
      - `done`: `{ type: "done", sessionId, title?, usage? }` — finalize the turn and persist `title` if present.
      - `error`: `{ type: "error", code, message }` — handle per the Error Matrix below.
-2. **Sync / recover a session — `GET /v1/sessions/:sessionId`**
+2. **List actor sessions — `GET /v1/sessions?limit=20&offset=0`**
+   - Returns `{ sessions: [{ sessionId, provider, title, inProgress, requestCount, totalInputTokens, totalOutputTokens, lastPromptPreview, createdAt, updatedAt }], limit, offset }`, strictly scoped to the authenticated `(source_id, actor_key)`.
+3. **Sync / recover a session — `GET /v1/sessions/:sessionId`**
    - Returns `{ sessionId, provider, title, inProgress, requestCount, totalInputTokens, totalOutputTokens, createdAt, updatedAt, turns }`.
    - Use on page reload, SSE disconnect, or `409 SESSION_BUSY`.
-3. **Delete a session — `DELETE /v1/sessions/:sessionId`**
+4. **Delete a session — `DELETE /v1/sessions/:sessionId`**
    - Deletes SQLite history, cancels any running turn on that session, and cleans the provider cache. Treat `404` as idempotent success.
-4. **Health check — `GET /health`**
+5. **OpenAI-compatible chat & models — `POST /v1/chat/completions` & `GET /v1/models`**
+   - Drop-in compatibility for OpenAI SDKs and Vercel AI SDK (`stream: true` or non-streaming JSON). Pass `X-Session-Id: <uuid>` for stateful sessions, or send stateless `messages` history.
+6. **Health check — `GET /health`**
    - Passive readiness check (no auth required, never spawns a CLI turn).
 
 ### 5. Reconnect & Error Handling Matrix
@@ -305,6 +315,20 @@ Optional headers:
 { "type": "error", "code": "BUSY" | "TIMEOUT" | "PROVIDER_ERROR" | "SESSION_EXPIRED" | "SESSION_NOT_FOUND" | "SESSION_BUSY" | "CANCELLED" | "RATE_LIMITED" | "CUTOFF" | "UNSAFE_PROMPT", "message": "..." }
 ```
 
+### `GET /v1/models` & `POST /v1/chat/completions` (OpenAI-Compatible)
+
+Drop-in OpenAI Chat Completions compatibility routed through the exact same `SecurityGuard`, fail-closed auth, model pinning, concurrency semaphore, detached execution, and SQLite logging:
+
+- `GET /v1/models` lists registered provider IDs (`antigravity`, `claude-code`, `mock`) and the caller's effective pinned model.
+- `POST /v1/chat/completions` supports both streaming (`stream: true`, `chat.completion.chunk` SSE ending in `data: [DONE]`, optional `stream_options.include_usage`) and non-streaming JSON responses.
+- Model pinning is fail-closed: only registered provider IDs, the caller's pinned model (`SOURCE_MODEL_MAP` / `AGY_DEFAULT_MODEL` / `SOURCE_CLAUDE_MODEL_MAP` / `CLAUDE_DEFAULT_MODEL`), or `default`/`auto` are accepted; unpinned models return `404 model_not_found`.
+- Custom `system`/`developer` messages, `tools`/`functions`, and `n > 1` are rejected while global profile locking is active.
+- Pass `X-Session-Id: <uuid>` for stateful multi-turn sessions (returned on every completion response).
+
+### `GET /v1/sessions`
+
+Lists sessions scoped strictly to the authenticated `(source_id, actor_key)` so client apps can render a "Recent Chats" sidebar without duplicating session state. Supports `?limit=20&offset=0`.
+
 ### `GET /v1/sessions/:sessionId`
 
 Retrieves a session's metadata (including the latest `title`, `inProgress` flag, and token totals) and its ordered conversation `turns` (`userPrompt` + clean `assistantResponse`). When a detached turn is still running after an SSE disconnect, `inProgress` is `true` and the latest turn has `status: "running"` with the partial `assistantResponse` buffered so far. Strictly scoped to the authenticated `sourceId` and `X-End-User-Id` (`403` on cross-source/cross-user access, `404` if not found or evicted).
@@ -349,6 +373,9 @@ Strictly passive—never spawns a CLI turn or interactive login. Returns uptime,
 - `GET /` (React Monitoring Dashboard — live sessions, logs, active jobs, and local playground)
 - `GET /admin/status`
 - `GET /admin/summary?window=24h|7d&source=...&hideLocal=true|false`
+- `GET /admin/timeseries?window=24h|7d&source=...&hideLocal=true|false`
+- `GET /admin/config` (redacted read-only effective config & per-source policy snapshot)
+- `GET /admin/alerts/status` & `POST /admin/alerts/test` (out-of-band webhook alerts for Discord, Slack, Telegram, or generic JSON)
 - `GET /admin/sessions?source=...&profile=...&hideLocal=true|false&limit=50&offset=0`
 - `GET /admin/sessions/:sessionId` & `DELETE /admin/sessions/:sessionId`
 - `GET /admin/logs?source=...&profile=...&status=...&sessionId=...&hideLocal=true|false&limit=50&offset=0`
@@ -358,9 +385,77 @@ Strictly passive—never spawns a CLI turn or interactive login. Returns uptime,
 - `GET /admin/events` (SSE live job, log, & security updates)
 - `POST /admin/playground/stream`
 
-## TypeScript Client Example
+## TypeScript SDK & OpenAI Examples
 
-Any backend or edge app (Cloudflare Worker, Next.js API route, Hono service, etc.) can stream from `OneConnector` using standard `fetch` + `ReadableStream`:
+### Option A: Zero-Dependency `@one-connector/client` SDK
+
+Use `packages/client` (`@one-connector/client`) to skip hand-rolling SSE parsing, reconnect-to-poll fallback, and Worker proxying:
+
+```ts
+import { OneConnectorClient, createOneConnectorProxyHandler } from "@one-connector/client";
+
+const client = new OneConnectorClient({
+  baseUrl: process.env.ONECONNECTOR_URL!, // e.g. "https://connector.example.com"
+  cfAccessClientId: process.env.CF_ACCESS_CLIENT_ID,
+  cfAccessClientSecret: process.env.CF_ACCESS_CLIENT_SECRET,
+  bearerToken: process.env.ONECONNECTOR_API_KEY,
+  sourceFeature: "chat-widget",
+});
+
+// Streams SSE and automatically falls back to polling GET /v1/sessions/:id on drops or 409 SESSION_BUSY
+const result = await client.streamChat({
+  userPrompt: "Summarize our roadmap",
+  sessionId: existingSessionId,
+  generateTitle: true,
+  endUserId: user.id,
+  endUserIp: clientIp,
+  onMeta: ({ sessionId }) => saveSessionId(sessionId),
+  onDelta: (text) => writeToClient(text),
+});
+
+// List actor-scoped chat history directly from OneConnector
+const { sessions } = await client.listSessions({ endUserId: user.id, limit: 20 });
+
+// Drop-in Cloudflare Worker / Fetch proxy handler (keeps credentials server-side)
+export const handleApiRequest = createOneConnectorProxyHandler({
+  baseUrl: process.env.ONECONNECTOR_URL!,
+  cfAccessClientId: process.env.CF_ACCESS_CLIENT_ID,
+  cfAccessClientSecret: process.env.CF_ACCESS_CLIENT_SECRET,
+  routePrefix: "/api/ai",
+  resolveActor: (req) => ({ endUserId: getUserIdFromCookie(req) }),
+});
+```
+
+### Option B: Standard OpenAI SDK (`POST /v1/chat/completions`)
+
+```ts
+import OpenAI from "openai";
+
+const openai = new OpenAI({
+  baseURL: `${process.env.ONECONNECTOR_URL}/v1`,
+  apiKey: process.env.ONECONNECTOR_API_KEY ?? "unused-when-cf-access-only",
+  defaultHeaders: {
+    "CF-Access-Client-Id": process.env.CF_ACCESS_CLIENT_ID ?? "",
+    "CF-Access-Client-Secret": process.env.CF_ACCESS_CLIENT_SECRET ?? "",
+    "X-End-User-Id": user.id,
+  },
+});
+
+const stream = await openai.chat.completions.create({
+  model: "antigravity", // or "claude-code", "default", or your pinned model ID
+  messages: [{ role: "user", content: "Hello from the OpenAI SDK!" }],
+  stream: true,
+  stream_options: { include_usage: true },
+});
+
+for await (const chunk of stream) {
+  process.stdout.write(chunk.choices[0]?.delta?.content ?? "");
+}
+```
+
+### Option C: Raw `fetch` SSE Client
+
+Any backend or edge app (Cloudflare Worker, Next.js API route, Hono service, etc.) can also stream directly using standard `fetch` + `ReadableStream`:
 
 ```ts
 export async function streamFromOneConnector(params: {
@@ -461,17 +556,26 @@ export async function streamFromOneConnector(params: {
 }
 ```
 
-## Global Profile
+## Global Profile & Per-Source Policies
 
-All client applications share a single enforced global profile under `profiles/`:
+By default, all client applications share a single enforced global profile under `profiles/`:
 
 ```text
 profiles/
 ├── AGENTS.md           # Global persona and strict safety rules
-└── agy-settings.json   # Locked-down CLI permissions (deny shell/write)
+├── agy-settings.json   # Locked-down CLI permissions (deny shell/write)
+└── sources/            # Optional server-side per-source personas (mapped via SOURCE_PROFILE_MAP)
+    └── my-app/
+        └── AGENTS.md
 ```
 
-Sessions (`sessionId`) are bound to `(source_id, provider_instance_id)` in SQLite—cross-source resume or read attempts are rejected with `403`.
+Server-side per-source policy maps in `.env` (never client-selectable):
+
+- `SOURCE_PROFILE_MAP` — map a `source_id` to a subdirectory inside `PROFILES_DIR` (always inherits global `agy-settings.json`).
+- `SOURCE_MODEL_MAP` / `SOURCE_CLAUDE_MODEL_MAP` — pin specific `antigravity` or `claude-code` models per `source_id` (validated against `AGY_ALLOWED_MODELS` / `CLAUDE_ALLOWED_MODELS`).
+- `SOURCE_RATE_LIMIT_MAP` — override per-actor or source-fallback hourly rate limits per `source_id`.
+
+Sessions (`sessionId`) are bound to `(source_id, actor_key, provider_instance_id)` in SQLite—cross-source or cross-user resume/read attempts are rejected with `403`.
 
 ## Cloudflare Tunnel & Zero Trust Setup
 

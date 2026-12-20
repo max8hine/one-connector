@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   AlertTriangle,
+  BarChart3,
   Clock,
   Cpu,
   EyeOff,
@@ -15,6 +16,7 @@ import {
   RefreshCw,
   Search,
   Server,
+  Settings2,
   Shield,
   ShieldAlert,
   ShieldCheck,
@@ -25,6 +27,8 @@ import {
 import type {
   AdminEvent,
   AdminStatusResponse,
+  AlertsStatusResponse,
+  EffectiveConfigResponse,
   LiveJobSnapshot,
   RequestLogRow,
   RequestStatus,
@@ -32,24 +36,31 @@ import type {
   SecurityState,
   SessionSummary,
   SummaryMetricsResponse,
+  TimeSeriesResponse,
 } from "@one-connector/contracts";
 import {
   cancelJob,
   deleteSession,
   getAdminStatus,
+  getAlertsStatus,
+  getEffectiveConfig,
   getJobs,
   getLogs,
   getSecurity,
   getSessions,
   getSummary,
+  getTimeSeries,
   probeProvider,
   resumeSecurityCutoff,
   subscribeAdminEvents,
   tripSecurityCutoff,
 } from "./api";
+import { EffectiveConfigPanel } from "./components/EffectiveConfigPanel";
 import { ExecutionLogCard } from "./components/ExecutionLogCard";
 import { PlaygroundDrawer } from "./components/PlaygroundDrawer";
 import { SessionCard } from "./components/SessionCard";
+import { SessionTranscriptDrawer } from "./components/SessionTranscriptDrawer";
+import { TimeSeriesCharts } from "./components/TimeSeriesCharts";
 import { formatClockTime, formatDurationMs, formatTokens, formatUptime, shortId } from "./format";
 
 function SourceBadge({
@@ -88,6 +99,12 @@ export function App() {
   const [securityState, setSecurityState] = useState<SecurityState | null>(null);
   const [securityEvents, setSecurityEvents] = useState<SecurityEventRow[]>([]);
   const [showSecurityEvents, setShowSecurityEvents] = useState(false);
+  const [showCharts, setShowCharts] = useState(false);
+  const [showConfigPanel, setShowConfigPanel] = useState(false);
+  const [timeSeries, setTimeSeries] = useState<TimeSeriesResponse | null>(null);
+  const [effectiveConfig, setEffectiveConfig] = useState<EffectiveConfigResponse | null>(null);
+  const [alertsStatus, setAlertsStatus] = useState<AlertsStatusResponse | null>(null);
+  const [transcriptSessionId, setTranscriptSessionId] = useState<string | null>(null);
   const [securityBusy, setSecurityBusy] = useState(false);
   const [sseConnected, setSseConnected] = useState(false);
   const [loading, setLoading] = useState(true);
@@ -111,6 +128,7 @@ export function App() {
   // Playground drawer state
   const [playgroundOpen, setPlaygroundOpen] = useState(false);
   const [playgroundSessionPrefill, setPlaygroundSessionPrefill] = useState<string>("");
+  const [playgroundProviderPrefill, setPlaygroundProviderPrefill] = useState<string>("");
 
   const liveTailRef = useRef(liveTail);
   liveTailRef.current = liveTail;
@@ -130,38 +148,56 @@ export function App() {
 
   const refreshData = useCallback(async () => {
     try {
-      const [statusRes, summaryRes, sessionsRes, logsRes, jobsRes, securityRes] = await Promise.all(
-        [
-          getAdminStatus(),
-          getSummary({
-            window: windowRange,
-            source: sourceFilter || undefined,
-            hideLocal,
-          }),
-          getSessions({
-            source: sourceFilter || undefined,
-            hideLocal,
-            limit: 120,
-          }),
-          getLogs({
-            source: sourceFilter || undefined,
-            status: statusFilter || undefined,
-            sessionId: selectedSessionId || undefined,
-            hideLocal,
-            limit: 150,
-          }),
-          getJobs(),
-          getSecurity(50),
-        ],
-      );
+      const [
+        statusRes,
+        summaryRes,
+        timeSeriesRes,
+        sessionsRes,
+        logsRes,
+        jobsRes,
+        securityRes,
+        configRes,
+        alertsRes,
+      ] = await Promise.all([
+        getAdminStatus(),
+        getSummary({
+          window: windowRange,
+          source: sourceFilter || undefined,
+          hideLocal,
+        }),
+        getTimeSeries({
+          window: windowRange,
+          source: sourceFilter || undefined,
+          hideLocal,
+        }),
+        getSessions({
+          source: sourceFilter || undefined,
+          hideLocal,
+          limit: 120,
+        }),
+        getLogs({
+          source: sourceFilter || undefined,
+          status: statusFilter || undefined,
+          sessionId: selectedSessionId || undefined,
+          hideLocal,
+          limit: 150,
+        }),
+        getJobs(),
+        getSecurity(50),
+        getEffectiveConfig(),
+        getAlertsStatus(),
+      ]);
 
       setStatus(statusRes);
       setSummary(summaryRes);
+      setTimeSeries(timeSeriesRes);
       setSessions(sessionsRes.sessions);
       setLogs(logsRes.logs);
       setLiveJobs(jobsRes.jobs);
       setSecurityState(securityRes.state);
       setSecurityEvents(securityRes.events);
+      setEffectiveConfig(configRes);
+      setAlertsStatus(alertsRes);
       setErrorBanner(null);
     } catch (err: unknown) {
       setErrorBanner(err instanceof Error ? err.message : "Failed to load admin telemetry");
@@ -461,6 +497,32 @@ export function App() {
 
             <button
               type="button"
+              onClick={() => setShowCharts((v) => !v)}
+              className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs font-medium shadow-xs transition ${
+                showCharts
+                  ? "border-sky-300 bg-sky-50 text-sky-800 hover:bg-sky-100"
+                  : "border-zinc-200 bg-white text-zinc-700 hover:border-zinc-300 hover:bg-zinc-50"
+              }`}
+            >
+              <BarChart3 className="h-3.5 w-3.5" />
+              <span>Charts</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setShowConfigPanel((v) => !v)}
+              className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs font-medium shadow-xs transition ${
+                showConfigPanel
+                  ? "border-zinc-400 bg-zinc-100 text-zinc-900"
+                  : "border-zinc-200 bg-white text-zinc-700 hover:border-zinc-300 hover:bg-zinc-50"
+              }`}
+            >
+              <Settings2 className="h-3.5 w-3.5" />
+              <span>Config</span>
+            </button>
+
+            <button
+              type="button"
               onClick={() => setShowSecurityEvents((v) => !v)}
               className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs font-medium shadow-xs transition ${
                 securityState?.status === "cutoff"
@@ -504,7 +566,9 @@ export function App() {
             <button
               type="button"
               onClick={() => {
+                const selected = sessions.find((s) => s.session_id === selectedSessionId);
                 setPlaygroundSessionPrefill(selectedSessionId ?? "");
+                setPlaygroundProviderPrefill(selected?.provider_instance_id ?? "");
                 setPlaygroundOpen(true);
               }}
               className="inline-flex items-center gap-1.5 rounded-md bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white shadow-xs transition hover:bg-emerald-700"
@@ -757,6 +821,16 @@ export function App() {
         </section>
 
         {/* Live Active Jobs Banner */}
+        {showConfigPanel && (
+          <EffectiveConfigPanel
+            config={effectiveConfig}
+            alertsStatus={alertsStatus}
+            onAlertsUpdated={setAlertsStatus}
+          />
+        )}
+
+        {showCharts && <TimeSeriesCharts data={timeSeries} />}
+
         {liveJobs.length > 0 && (
           <section className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-3.5 shadow-xs">
             <div className="mb-2 flex items-center justify-between">
@@ -961,8 +1035,10 @@ export function App() {
                       );
                       setSelectedLogId(null);
                     }}
+                    onViewTranscript={() => setTranscriptSessionId(sess.session_id)}
                     onResume={() => {
                       setPlaygroundSessionPrefill(sess.session_id);
+                      setPlaygroundProviderPrefill(sess.provider_instance_id);
                       setPlaygroundOpen(true);
                     }}
                     onRequestDelete={() => setConfirmDeleteSessionId(sess.session_id)}
@@ -997,8 +1073,12 @@ export function App() {
                   No matching logs yet. Requests hitting{" "}
                   <code className="rounded bg-zinc-100 px-1 py-0.5 text-zinc-700">
                     /v1/chat/stream
-                  </code>{" "}
-                  or{" "}
+                  </code>
+                  ,{" "}
+                  <code className="rounded bg-zinc-100 px-1 py-0.5 text-zinc-700">
+                    /v1/chat/completions
+                  </code>
+                  , or{" "}
                   <code className="rounded bg-zinc-100 px-1 py-0.5 text-zinc-700">Playground</code>{" "}
                   stream here automatically.
                 </div>
@@ -1026,12 +1106,32 @@ export function App() {
       </main>
 
       <PlaygroundDrawer
-        key={`${playgroundOpen}-${playgroundSessionPrefill}`}
+        key={`${playgroundOpen}-${playgroundSessionPrefill}-${playgroundProviderPrefill}`}
         open={playgroundOpen}
         onClose={() => setPlaygroundOpen(false)}
         providers={status?.providers ?? []}
         initialSessionId={playgroundSessionPrefill}
+        initialProvider={playgroundProviderPrefill}
         onSessionResolved={(sid) => setSelectedSessionId(sid)}
+      />
+
+      <SessionTranscriptDrawer
+        sessionId={transcriptSessionId}
+        onClose={() => setTranscriptSessionId(null)}
+        onOpenPlayground={(sid) => {
+          const matched = sessions.find((s) => s.session_id === sid);
+          setPlaygroundSessionPrefill(sid);
+          setPlaygroundProviderPrefill(matched?.provider_instance_id ?? "");
+          setPlaygroundOpen(true);
+        }}
+        onDeleted={(sid) => {
+          setSessions((prev) => prev.filter((s) => s.session_id !== sid));
+          if (selectedSessionId === sid) {
+            setSelectedSessionId(null);
+            setSelectedLogId(null);
+          }
+          void refreshData();
+        }}
       />
     </div>
   );

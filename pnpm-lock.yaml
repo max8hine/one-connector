@@ -206,6 +206,9 @@ importers:
       '@one-connector/provider-antigravity':
         specifier: workspace:*
         version: link:../../packages/provider-antigravity
+      '@one-connector/provider-claude-code':
+        specifier: workspace:*
+        version: link:../../packages/provider-claude-code
       '@one-connector/provider-core':
         specifier: workspace:*
         version: link:../../packages/provider-core
@@ -247,6 +250,8 @@ importers:
         specifier: ^4.1.0
         version: 4.3.5
 
+  packages/client: {}
+
   packages/contracts:
     dependencies:
       zod:
@@ -254,6 +259,18 @@ importers:
         version: 3.25.76
 
   packages/provider-antigravity:
+    dependencies:
+      '@one-connector/contracts':
+        specifier: workspace:*
+        version: link:../contracts
+      '@one-connector/provider-core':
+        specifier: workspace:*
+        version: link:../provider-core
+      zod:
+        specifier: ^3.24.2
+        version: 3.25.76
+
+  packages/provider-claude-code:
     dependencies:
       '@one-connector/contracts':
         specifier: workspace:*

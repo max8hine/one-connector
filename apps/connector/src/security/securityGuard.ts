@@ -129,7 +129,13 @@ export class SecurityGuard {
     readonly sourceId: string;
     readonly endUserId?: string;
     readonly endUserIp?: string;
+    readonly userRateLimitMaxOverride?: number;
+    readonly sourceFallbackRateLimitMaxOverride?: number;
   }): ActorIdentity {
+    const userLimit = input.userRateLimitMaxOverride ?? this.#config.userRateLimitMax;
+    const fallbackLimit =
+      input.sourceFallbackRateLimitMaxOverride ?? this.#config.sourceFallbackRateLimitMax;
+
     const cleanUserId = input.endUserId
       ?.replace(/[\r\n\t\0]/g, "")
       .trim()
@@ -137,7 +143,7 @@ export class SecurityGuard {
     if (cleanUserId) {
       return {
         actorKey: `user:${input.sourceId}:${cleanUserId}`,
-        limitMax: this.#config.userRateLimitMax,
+        limitMax: userLimit,
       };
     }
 
@@ -154,13 +160,13 @@ export class SecurityGuard {
         .slice(0, 16);
       return {
         actorKey: `ip:${input.sourceId}:${digest}`,
-        limitMax: this.#config.userRateLimitMax,
+        limitMax: userLimit,
       };
     }
 
     return {
       actorKey: `source:${input.sourceId}`,
-      limitMax: this.#config.sourceFallbackRateLimitMax,
+      limitMax: fallbackLimit,
     };
   }
 

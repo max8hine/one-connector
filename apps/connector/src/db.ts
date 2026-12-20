@@ -8,12 +8,15 @@ import type {
   SecurityEventRow,
   SecurityState,
   SessionDetailResponse,
+  SessionListItem,
   SessionSummary,
   SessionTurn,
   SessionTurnStatus,
   SourceSummary,
   SourceType,
   SummaryMetricsResponse,
+  TimeSeriesBucket,
+  TimeSeriesResponse,
 } from "@one-connector/contracts";
 
 export interface SessionRecord {
@@ -574,6 +577,227 @@ export class ConnectorDatabase {
       createdAt: row.created_at,
       updatedAt: row.updated_at,
       turns,
+    };
+  }
+
+  listSessionsForActor(input: {
+    readonly sourceId: string;
+    readonly actorKey: string;
+    readonly limit: number;
+    readonly offset: number;
+  }): SessionListItem[] {
+    const rows = this.#db
+      .prepare(
+        `SELECT
+           s.session_id,
+           s.provider_instance_id,
+           s.title,
+           COALESCE(agg.request_count, 0) AS request_count,
+           COALESCE(agg.total_input_tokens, 0) AS total_input_tokens,
+           COALESCE(agg.total_output_tokens, 0) AS total_output_tokens,
+           latest.prompt_preview AS last_prompt_preview,
+           s.created_at,
+           s.updated_at
+         FROM sessions s
+         LEFT JOIN (
+           SELECT
+             session_id,
+             COUNT(*) AS request_count,
+             COALESCE(SUM(COALESCE(input_tokens, 0)), 0) AS total_input_tokens,
+             COALESCE(SUM(COALESCE(output_tokens, 0)), 0) AS total_output_tokens,
+             MAX(rowid) AS latest_rowid
+           FROM request_logs
+           WHERE session_id IS NOT NULL
+           GROUP BY session_id
+         ) agg ON agg.session_id = s.session_id
+         LEFT JOIN request_logs latest ON latest.rowid = agg.latest_rowid
+         WHERE s.source_id = ? AND s.actor_key = ?
+         ORDER BY s.updated_at DESC, s.rowid DESC
+         LIMIT ? OFFSET ?`,
+      )
+      .all(input.sourceId, input.actorKey, input.limit, input.offset) as Array<{
+      session_id: string;
+      provider_instance_id: string;
+      title: string | null;
+      request_count: number;
+      total_input_tokens: number;
+      total_output_tokens: number;
+      last_prompt_preview: string | null;
+      created_at: string;
+      updated_at: string;
+    }>;
+
+    return rows.map((row) => ({
+      sessionId: row.session_id,
+      provider: row.provider_instance_id,
+      title: row.title,
+      inProgress: false,
+      requestCount: row.request_count,
+      totalInputTokens: row.total_input_tokens,
+      totalOutputTokens: row.total_output_tokens,
+      lastPromptPreview: row.last_prompt_preview,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    }));
+  }
+
+  queryTimeSeries(input: QuerySummaryInput): TimeSeriesResponse {
+    const is7d = input.window === "7d";
+    const granularity = is7d ? "day" : "hour";
+    const windowClause = is7d
+      ? "datetime('now', '-6 days', 'start of day')"
+      : "datetime('now', '-23 hours')";
+    const bucketExpr = is7d
+      ? "strftime('%Y-%m-%d', created_at)"
+      : "strftime('%Y-%m-%dT%H:00:00Z', created_at)";
+
+    const clauses: string[] = [`created_at >= ${windowClause}`];
+    const params: string[] = [];
+
+    if (input.source) {
+      clauses.push("source_id = ?");
+      params.push(input.source);
+    }
+    if (input.hideLocal) {
+      clauses.push("source_type != 'local'");
+    }
+
+    const rows = this.#db
+      .prepare(
+        `SELECT ${bucketExpr} AS bucket, status, duration_ms, input_tokens, output_tokens
+         FROM request_logs
+         WHERE ${clauses.join(" AND ")}
+         ORDER BY bucket ASC`,
+      )
+      .all(...params) as Array<{
+      bucket: string;
+      status: RequestStatus;
+      duration_ms: number;
+      input_tokens: number | null;
+      output_tokens: number | null;
+    }>;
+
+    interface AccBucket {
+      totalRequests: number;
+      successCount: number;
+      errorCount: number;
+      busyCount: number;
+      abortedCount: number;
+      blockedCount: number;
+      inputTokens: number;
+      outputTokens: number;
+      latencies: number[];
+    }
+
+    const acc = new Map<string, AccBucket>();
+    const now = new Date();
+    const bucketKeys: string[] = [];
+
+    if (is7d) {
+      const start = new Date(
+        Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() - 6),
+      );
+      for (let i = 0; i < 7; i++) {
+        const d = new Date(start.getTime() + i * 86_400_000);
+        const key = d.toISOString().slice(0, 10);
+        bucketKeys.push(key);
+        acc.set(key, {
+          totalRequests: 0,
+          successCount: 0,
+          errorCount: 0,
+          busyCount: 0,
+          abortedCount: 0,
+          blockedCount: 0,
+          inputTokens: 0,
+          outputTokens: 0,
+          latencies: [],
+        });
+      }
+    } else {
+      const currentHourMs = Date.UTC(
+        now.getUTCFullYear(),
+        now.getUTCMonth(),
+        now.getUTCDate(),
+        now.getUTCHours(),
+      );
+      for (let i = 23; i >= 0; i--) {
+        const d = new Date(currentHourMs - i * 3_600_000);
+        const key = `${d.toISOString().slice(0, 13)}:00:00Z`;
+        bucketKeys.push(key);
+        acc.set(key, {
+          totalRequests: 0,
+          successCount: 0,
+          errorCount: 0,
+          busyCount: 0,
+          abortedCount: 0,
+          blockedCount: 0,
+          inputTokens: 0,
+          outputTokens: 0,
+          latencies: [],
+        });
+      }
+    }
+
+    for (const row of rows) {
+      let bucket = acc.get(row.bucket);
+      if (!bucket) {
+        bucket = {
+          totalRequests: 0,
+          successCount: 0,
+          errorCount: 0,
+          busyCount: 0,
+          abortedCount: 0,
+          blockedCount: 0,
+          inputTokens: 0,
+          outputTokens: 0,
+          latencies: [],
+        };
+        acc.set(row.bucket, bucket);
+        bucketKeys.push(row.bucket);
+      }
+
+      bucket.totalRequests++;
+      if (row.status === "success") {
+        bucket.successCount++;
+        bucket.latencies.push(row.duration_ms);
+      } else if (row.status === "error") {
+        bucket.errorCount++;
+      } else if (row.status === "busy") {
+        bucket.busyCount++;
+      } else if (row.status === "aborted") {
+        bucket.abortedCount++;
+      } else if (row.status === "blocked") {
+        bucket.blockedCount++;
+      }
+
+      bucket.inputTokens += row.input_tokens ?? 0;
+      bucket.outputTokens += row.output_tokens ?? 0;
+    }
+
+    const buckets: TimeSeriesBucket[] = bucketKeys
+      .sort((a, b) => a.localeCompare(b))
+      .map((key) => {
+        const b = acc.get(key)!;
+        const sorted = [...b.latencies].sort((x, y) => x - y);
+        return {
+          bucket: key,
+          totalRequests: b.totalRequests,
+          successCount: b.successCount,
+          errorCount: b.errorCount,
+          busyCount: b.busyCount,
+          abortedCount: b.abortedCount,
+          blockedCount: b.blockedCount,
+          inputTokens: b.inputTokens,
+          outputTokens: b.outputTokens,
+          medianLatencyMs: percentile(sorted, 0.5),
+          p95LatencyMs: percentile(sorted, 0.95),
+        };
+      });
+
+    return {
+      window: input.window,
+      granularity,
+      buckets,
     };
   }
 

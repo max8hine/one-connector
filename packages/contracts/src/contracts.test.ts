@@ -2,6 +2,10 @@ import { describe, expect, it } from "vite-plus/test";
 import {
   ChatStreamRequestSchema,
   MAX_USER_PROMPT_CHARS,
+  OpenAIChatCompletionChunkSchema,
+  OpenAIChatCompletionRequestSchema,
+  OpenAIChatCompletionResponseSchema,
+  OpenAIModelListResponseSchema,
   SessionDetailResponseSchema,
   StreamEventSchema,
 } from "./index.ts";
@@ -118,5 +122,78 @@ describe("SessionDetailResponseSchema", () => {
       ],
     });
     expect(parsed.success).toBe(true);
+  });
+});
+
+describe("OpenAI compatibility schemas", () => {
+  it("validates chat completion requests with string or text-part content", () => {
+    expect(
+      OpenAIChatCompletionRequestSchema.safeParse({
+        model: "antigravity",
+        messages: [{ role: "user", content: "Hello" }],
+        stream: true,
+        stream_options: { include_usage: true },
+      }).success,
+    ).toBe(true);
+
+    expect(
+      OpenAIChatCompletionRequestSchema.safeParse({
+        model: "default",
+        messages: [{ role: "user", content: [{ type: "text", text: "Hi there" }] }],
+      }).success,
+    ).toBe(true);
+
+    expect(
+      OpenAIChatCompletionRequestSchema.safeParse({
+        model: "default",
+        messages: [],
+      }).success,
+    ).toBe(false);
+  });
+
+  it("validates completion responses, streaming chunks, and model lists", () => {
+    expect(
+      OpenAIChatCompletionResponseSchema.safeParse({
+        id: "chatcmpl-123",
+        object: "chat.completion",
+        created: 1_700_000_000,
+        model: "antigravity",
+        choices: [
+          {
+            index: 0,
+            message: { role: "assistant", content: "Hello!" },
+            logprobs: null,
+            finish_reason: "stop",
+          },
+        ],
+        usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+      }).success,
+    ).toBe(true);
+
+    expect(
+      OpenAIChatCompletionChunkSchema.safeParse({
+        id: "chatcmpl-123",
+        object: "chat.completion.chunk",
+        created: 1_700_000_000,
+        model: "antigravity",
+        choices: [
+          {
+            index: 0,
+            delta: { role: "assistant", content: "Hel" },
+            logprobs: null,
+            finish_reason: null,
+          },
+        ],
+      }).success,
+    ).toBe(true);
+
+    expect(
+      OpenAIModelListResponseSchema.safeParse({
+        object: "list",
+        data: [
+          { id: "antigravity", object: "model", created: 1_700_000_000, owned_by: "one-connector" },
+        ],
+      }).success,
+    ).toBe(true);
   });
 });

@@ -10,15 +10,18 @@ import {
   SessionIdSchema,
 } from "@one-connector/contracts";
 import { resolveGlobalProfile } from "@one-connector/provider-core";
+import { AlertService } from "./alerting.ts";
 import { SessionNotFoundError } from "./db.ts";
 import { SecurityGuard } from "./security/securityGuard.ts";
 import { attachLiveTurnState, deleteProviderConversations } from "./sessionHelpers.ts";
+import { buildEffectiveConfigSummary } from "./sourcePolicy.ts";
 import { handleChatStreamRequest, type StreamDeps } from "./streamExecution.ts";
 
 const MAX_REQUEST_BODY_BYTES = 16 * 1024;
 
 export interface AdminServerDeps extends StreamDeps {
   readonly startedAtMs?: number;
+  readonly alertService?: AlertService;
 }
 
 const CONTENT_TYPES: Readonly<Record<string, string>> = {
@@ -43,6 +46,11 @@ export function createAdminApp(deps: AdminServerDeps): Hono {
       db: deps.db,
       jobManager: deps.jobManager,
       config: deps.config.security,
+    });
+  const alertService =
+    deps.alertService ??
+    new AlertService({
+      config: deps.config.alerts,
     });
 
   app.get("/admin/status", (c) => {
@@ -94,6 +102,31 @@ export function createAdminApp(deps: AdminServerDeps): Hono {
 
     const summary = deps.db.querySummary({ window, source, hideLocal });
     return c.json(summary);
+  });
+
+  app.get("/admin/timeseries", (c) => {
+    const rawWindow = c.req.query("window");
+    const window = rawWindow === "7d" ? "7d" : "24h";
+    const source = c.req.query("source") || undefined;
+    const hideLocal = c.req.query("hideLocal") === "true";
+
+    return c.json(deps.db.queryTimeSeries({ window, source, hideLocal }));
+  });
+
+  app.get("/admin/config", (c) => {
+    return c.json(buildEffectiveConfigSummary(deps.config));
+  });
+
+  app.get("/admin/alerts/status", (c) => {
+    return c.json(alertService.getStatus());
+  });
+
+  app.post("/admin/alerts/test", async (c) => {
+    const result = await alertService.sendTestAlert();
+    return c.json(
+      { ...result, status: alertService.getStatus() },
+      result.ok ? 200 : alertService.enabled ? 502 : 400,
+    );
   });
 
   app.get("/admin/logs", (c) => {
@@ -210,6 +243,7 @@ export function createAdminApp(deps: AdminServerDeps): Hono {
 
     const snapshot = await instance.activeProbe(profileDir);
     deps.registry.setCachedSnapshot(snapshot);
+    void alertService.notifyProviderStatus(snapshot);
     return c.json(snapshot);
   });
 

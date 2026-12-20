@@ -122,3 +122,26 @@ export const SessionDetailResponseSchema = z.object({
 });
 
 export type SessionDetailResponse = z.infer<typeof SessionDetailResponseSchema>;
+
+export const SessionListItemSchema = z.object({
+  sessionId: SessionIdSchema,
+  provider: ProviderInstanceIdSchema,
+  title: z.string().nullable(),
+  inProgress: z.boolean(),
+  requestCount: z.number().int().nonnegative(),
+  totalInputTokens: z.number().int().nonnegative(),
+  totalOutputTokens: z.number().int().nonnegative(),
+  lastPromptPreview: z.string().nullable(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+});
+
+export type SessionListItem = z.infer<typeof SessionListItemSchema>;
+
+export const SessionListResponseSchema = z.object({
+  sessions: z.array(SessionListItemSchema),
+  limit: z.number().int().positive(),
+  offset: z.number().int().nonnegative(),
+});
+
+export type SessionListResponse = z.infer<typeof SessionListResponseSchema>;

@@ -3,6 +3,12 @@ import { bodyLimit } from "hono/body-limit";
 import { SessionIdSchema, type HealthResponse } from "@one-connector/contracts";
 import type { AuthService } from "./auth.ts";
 import { SessionNotFoundError, SessionScopeMismatchError } from "./db.ts";
+import {
+  buildOpenAIErrorBody,
+  handleOpenAIChatCompletions,
+  handleOpenAIModels,
+  isOpenAICompatPath,
+} from "./openaiCompat.ts";
 import type { SecurityGuard } from "./security/securityGuard.ts";
 import {
   createAuthMiddleware,
@@ -11,6 +17,7 @@ import {
   type TunnelVariables,
 } from "./security/securityMiddleware.ts";
 import { attachLiveTurnState, deleteProviderConversations } from "./sessionHelpers.ts";
+import { resolveSourceRateLimits } from "./sourcePolicy.ts";
 import { handleChatStreamRequest, type StreamDeps } from "./streamExecution.ts";
 
 const MAX_REQUEST_BODY_BYTES = 16 * 1024;
@@ -47,7 +54,19 @@ export function createTunnelApp(deps: TunnelServerDeps): Hono<{
     "/v1/*",
     bodyLimit({
       maxSize: MAX_REQUEST_BODY_BYTES,
-      onError: (c) => c.json({ error: "Request body exceeds 16 KB limit" }, 413),
+      onError: (c) => {
+        if (isOpenAICompatPath(c.req.path)) {
+          return c.json(
+            buildOpenAIErrorBody({
+              message: "Request body exceeds 16 KB limit",
+              type: "invalid_request_error",
+              code: "request_too_large",
+            }),
+            413,
+          );
+        }
+        return c.json({ error: "Request body exceeds 16 KB limit" }, 413);
+      },
     }),
   );
 
@@ -56,6 +75,7 @@ export function createTunnelApp(deps: TunnelServerDeps): Hono<{
   app.use(
     "/v1/chat/stream",
     createRequestGuardMiddleware({
+      config: deps.config,
       db: deps.db,
       jobManager: deps.jobManager,
       securityGuard: deps.securityGuard,
@@ -72,16 +92,20 @@ export function createTunnelApp(deps: TunnelServerDeps): Hono<{
     });
   });
 
-  const runSessionRoute = (
-    c: Context<{ Variables: TunnelVariables }>,
-    handler: (ctx: { sessionId: string; sourceId: string; actorKey: string }) => Response,
-  ): Response => {
+  app.get("/v1/models", (c) => handleOpenAIModels(c, deps));
+
+  app.post("/v1/chat/completions", (c) => handleOpenAIChatCompletions(c, deps));
+
+  const resolveActorAndCheckRateLimit = (c: Context<{ Variables: TunnelVariables }>) => {
     const requestId = c.get("requestId");
     const source = c.get("source");
+    const sourceRateLimits = resolveSourceRateLimits(deps.config, source.sourceId);
     const actor = deps.securityGuard.resolveActor({
       sourceId: source.sourceId,
       endUserId: c.req.header("x-end-user-id"),
       endUserIp: c.req.header("x-end-user-ip"),
+      userRateLimitMaxOverride: sourceRateLimits.userRateLimitMax,
+      sourceFallbackRateLimitMaxOverride: sourceRateLimits.sourceFallbackRateLimitMax,
     });
 
     const rateCheck = deps.securityGuard.checkRateLimit({
@@ -93,15 +117,29 @@ export function createTunnelApp(deps: TunnelServerDeps): Hono<{
       if (rateCheck.retryAfterSeconds !== undefined) {
         c.header("Retry-After", String(rateCheck.retryAfterSeconds));
       }
-      return c.json(
-        {
-          type: "error",
-          code: rateCheck.tripped ? "CUTOFF" : "RATE_LIMITED",
-          message: rateCheck.reason ?? "Rate limit exceeded",
-        },
-        rateCheck.tripped ? 503 : 429,
-      );
+      return {
+        ok: false as const,
+        response: c.json(
+          {
+            type: "error",
+            code: rateCheck.tripped ? "CUTOFF" : "RATE_LIMITED",
+            message: rateCheck.reason ?? "Rate limit exceeded",
+          },
+          rateCheck.tripped ? 503 : 429,
+        ),
+      };
     }
+
+    return { ok: true as const, requestId, source, actor };
+  };
+
+  const runSessionRoute = (
+    c: Context<{ Variables: TunnelVariables }>,
+    handler: (ctx: { sessionId: string; sourceId: string; actorKey: string }) => Response,
+  ): Response => {
+    const gate = resolveActorAndCheckRateLimit(c);
+    if (!gate.ok) return gate.response;
+    const { requestId, source, actor } = gate;
 
     const parsedId = SessionIdSchema.safeParse(c.req.param("sessionId"));
     if (!parsedId.success) {
@@ -139,6 +177,31 @@ export function createTunnelApp(deps: TunnelServerDeps): Hono<{
       throw error;
     }
   };
+
+  app.get("/v1/sessions", (c) => {
+    const gate = resolveActorAndCheckRateLimit(c);
+    if (!gate.ok) return gate.response;
+
+    const limit = Math.min(
+      100,
+      Math.max(1, Number.parseInt(c.req.query("limit") ?? "20", 10) || 20),
+    );
+    const offset = Math.max(0, Number.parseInt(c.req.query("offset") ?? "0", 10) || 0);
+
+    const sessions = deps.db
+      .listSessionsForActor({
+        sourceId: gate.source.sourceId,
+        actorKey: gate.actor.actorKey,
+        limit,
+        offset,
+      })
+      .map((item) => ({
+        ...item,
+        inProgress: deps.jobManager.hasActiveJobForSession(item.sessionId),
+      }));
+
+    return c.json({ sessions, limit, offset });
+  });
 
   app.get("/v1/sessions/:sessionId", (c) =>
     runSessionRoute(c, ({ sessionId, sourceId, actorKey }) => {

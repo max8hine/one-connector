@@ -6,6 +6,7 @@ import {
   ChatStreamRequestSchema,
   type RequestStatus,
   type SourceType,
+  type StreamErrorCode,
   type StreamEvent,
   type Usage,
 } from "@one-connector/contracts";
@@ -13,7 +14,6 @@ import {
   ProfileNotFoundError,
   type ProviderRegistry,
   TitleStreamFilter,
-  resolveGlobalProfile,
   wrapUntrustedPrompt,
 } from "@one-connector/provider-core";
 import type { ConnectorConfig } from "./config.ts";
@@ -21,9 +21,14 @@ import { type ConnectorDatabase, SessionNotFoundError, SessionScopeMismatchError
 import type { JobManager } from "./jobManager.ts";
 import type { SecurityGuard } from "./security/securityGuard.ts";
 import { deleteProviderConversations } from "./sessionHelpers.ts";
+import {
+  resolveSourceEffectiveModel,
+  resolveSourcePinnedModel,
+  resolveSourcePolicy,
+} from "./sourcePolicy.ts";
 
 const SSE_KEEPALIVE_INTERVAL_MS = 15_000;
-const PROMPT_PREVIEW_MAX_CHARS = 160;
+export const PROMPT_PREVIEW_MAX_CHARS = 160;
 
 export interface StreamDeps {
   readonly config: ConnectorConfig;
@@ -33,17 +38,18 @@ export interface StreamDeps {
   readonly securityGuard?: SecurityGuard;
 }
 
-interface SseStreamWriter {
+export interface SseStreamWriter {
   writeSSE(message: { data: string }): Promise<void>;
   write(data: string): Promise<unknown>;
 }
 
 /**
- * Buffers early events before `streamSSE` opens and detaches cleanly if the client
- * socket aborts, allowing the underlying provider turn to finish in the background.
+ * Buffers early SSE frames before `streamSSE` opens and detaches cleanly if the
+ * client socket aborts, allowing the underlying provider turn to finish in the
+ * background without losing DB logs or leaking child processes.
  */
-class DetachedSseRelay {
-  readonly #pending: StreamEvent[] = [];
+export class DetachedSseRelay {
+  readonly #pending: string[] = [];
   #stream: SseStreamWriter | null = null;
   #disconnected = false;
   #closed = false;
@@ -54,11 +60,11 @@ class DetachedSseRelay {
     this.#disconnected = initialAborted;
   }
 
-  push(event: StreamEvent): void {
+  pushData(data: string): void {
     if (this.#disconnected || this.#closed) return;
 
     if (!this.#stream) {
-      this.#pending.push(event);
+      this.#pending.push(data);
       return;
     }
 
@@ -66,11 +72,15 @@ class DetachedSseRelay {
     this.#writeChain = this.#writeChain.then(async () => {
       if (this.#disconnected) return;
       try {
-        await target.writeSSE({ data: JSON.stringify(event) });
+        await target.writeSSE({ data });
       } catch {
         this.#detach();
       }
     });
+  }
+
+  pushJson(payload: unknown): void {
+    this.pushData(JSON.stringify(payload));
   }
 
   close(): void {
@@ -92,7 +102,7 @@ class DetachedSseRelay {
 
     while (this.#pending.length > 0 && !this.#disconnected) {
       const next = this.#pending.shift()!;
-      this.push(next);
+      this.pushData(next);
     }
 
     await this.#writeChain;
@@ -137,6 +147,471 @@ class DetachedSseRelay {
     this.#resolveDone?.();
     this.#resolveDone = null;
   }
+}
+
+export type StartTurnErrorCode =
+  | "PROFILE_NOT_FOUND"
+  | "SYSTEM_CONTEXT_NOT_ALLOWED"
+  | "UNKNOWN_PROVIDER"
+  | "SESSION_RESUME_UNSUPPORTED"
+  | "SESSION_NOT_FOUND"
+  | "SESSION_SCOPE_MISMATCH"
+  | "SESSION_BUSY"
+  | "BUSY";
+
+export interface StartTurnFailure {
+  readonly ok: false;
+  readonly status: 400 | 403 | 404 | 409 | 429;
+  readonly code: StartTurnErrorCode;
+  readonly message: string;
+}
+
+export interface TurnCompletionResult {
+  readonly status: RequestStatus;
+  readonly sessionId: string;
+  readonly assistantResponse: string;
+  readonly title?: string;
+  readonly usage?: Usage;
+  readonly errorCode?: StreamErrorCode;
+  readonly errorMessage?: string;
+}
+
+export interface StartTurnSuccess {
+  readonly ok: true;
+  readonly sessionId: string;
+  readonly providerInstanceId: string;
+  readonly effectiveModel?: string;
+  readonly completion: Promise<TurnCompletionResult>;
+}
+
+export type StartTurnResult = StartTurnFailure | StartTurnSuccess;
+
+export interface StartConnectorTurnParams {
+  readonly requestId: string;
+  readonly sourceId: string;
+  readonly sourceType: SourceType;
+  readonly sourceFeature: string | null;
+  readonly actorKey: string | null;
+  readonly providerInstanceId: string;
+  readonly userPrompt: string;
+  readonly promptPreview?: string;
+  readonly sessionId?: string;
+  readonly generateTitle?: boolean;
+  readonly hasSystemContext?: boolean;
+  readonly onEvent?: (event: StreamEvent) => void;
+  readonly onFinish?: () => void;
+}
+
+export function resolveEffectiveAntigravityModel(
+  config: ConnectorConfig,
+  sourceId: string,
+): string | undefined {
+  return resolveSourceEffectiveModel(config, sourceId, "antigravity");
+}
+
+/**
+ * Shared detached turn execution engine used by both `/v1/chat/stream` and
+ * OpenAI-compatible `/v1/chat/completions`. Enforces global profile rules,
+ * session scoping, concurrency caps, SQLite commit-before-release, and
+ * SecurityGuard anomaly accounting identically across wire protocols.
+ */
+export function startConnectorTurn(
+  deps: StreamDeps,
+  params: StartConnectorTurnParams,
+): StartTurnResult {
+  const promptPreview = (params.promptPreview ?? params.userPrompt).slice(
+    0,
+    PROMPT_PREVIEW_MAX_CHARS,
+  );
+
+  let sourcePolicy;
+  try {
+    sourcePolicy = resolveSourcePolicy(deps.config, params.sourceId);
+  } catch (error) {
+    if (error instanceof ProfileNotFoundError) {
+      return {
+        ok: false,
+        status: 404,
+        code: "PROFILE_NOT_FOUND",
+        message: error.message,
+      };
+    }
+    throw error;
+  }
+  const profile = sourcePolicy.profile;
+
+  if (params.hasSystemContext && !profile.allowSystemContext) {
+    return {
+      ok: false,
+      status: 400,
+      code: "SYSTEM_CONTEXT_NOT_ALLOWED",
+      message: "Custom systemContext is not allowed",
+    };
+  }
+
+  const instance = deps.registry.getInstance(params.providerInstanceId);
+  if (!instance) {
+    return {
+      ok: false,
+      status: 404,
+      code: "UNKNOWN_PROVIDER",
+      message: `Unknown provider instance: ${params.providerInstanceId}`,
+    };
+  }
+
+  if (params.sessionId && !instance.capabilities.sessionResume) {
+    return {
+      ok: false,
+      status: 400,
+      code: "SESSION_RESUME_UNSUPPORTED",
+      message: `Provider "${instance.instanceId}" does not support sessionResume`,
+    };
+  }
+
+  let session;
+  try {
+    session = deps.db.resolveOrCreateSession({
+      requestedSessionId: params.sessionId,
+      fallbackSessionId: crypto.randomUUID(),
+      sourceId: params.sourceId,
+      actorKey: params.actorKey,
+      providerInstanceId: instance.instanceId,
+    });
+  } catch (error) {
+    if (error instanceof SessionNotFoundError) {
+      const notFoundRow = deps.db.insertRequestLog({
+        id: params.requestId,
+        sourceId: params.sourceId,
+        sourceType: params.sourceType,
+        sourceFeature: params.sourceFeature,
+        actorKey: params.actorKey,
+        providerInstanceId: instance.instanceId,
+        sessionId: params.sessionId ?? null,
+        status: "error",
+        durationMs: 0,
+        promptPreview,
+        errorMessage: error.message,
+      });
+      deps.jobManager.publishLogCreated(notFoundRow);
+      return {
+        ok: false,
+        status: 404,
+        code: "SESSION_NOT_FOUND",
+        message: error.message,
+      };
+    }
+    if (error instanceof SessionScopeMismatchError) {
+      if (params.sourceType === "tunnel") {
+        deps.securityGuard?.recordSessionHijack({
+          sourceId: params.sourceId,
+          actorKey: params.actorKey,
+          requestId: params.requestId,
+          sessionId: params.sessionId ?? "",
+        });
+      }
+      const blockedRow = deps.db.insertRequestLog({
+        id: params.requestId,
+        sourceId: params.sourceId,
+        sourceType: params.sourceType,
+        sourceFeature: params.sourceFeature,
+        actorKey: params.actorKey,
+        providerInstanceId: instance.instanceId,
+        sessionId: params.sessionId ?? null,
+        status: "blocked",
+        durationMs: 0,
+        promptPreview,
+        errorMessage: error.message,
+      });
+      deps.jobManager.publishLogCreated(blockedRow);
+      return {
+        ok: false,
+        status: 403,
+        code: "SESSION_SCOPE_MISMATCH",
+        message: error.message,
+      };
+    }
+    throw error;
+  }
+
+  if (!params.sessionId && deps.config.maxSessionsPerUser > 0) {
+    const evicted = deps.db.evictExcessUserSessions({
+      sourceId: params.sourceId,
+      actorKey: params.actorKey,
+      maxSessions: deps.config.maxSessionsPerUser,
+      excludeSessionIds: [...deps.jobManager.getActiveSessionIds(), session.sessionId],
+    });
+    if (evicted.length > 0) {
+      void deleteProviderConversations(deps.registry, evicted);
+    }
+  }
+
+  if (deps.jobManager.hasActiveJobForSession(session.sessionId)) {
+    const busyRow = deps.db.insertRequestLog({
+      id: params.requestId,
+      sourceId: params.sourceId,
+      sourceType: params.sourceType,
+      sourceFeature: params.sourceFeature,
+      actorKey: params.actorKey,
+      providerInstanceId: instance.instanceId,
+      sessionId: session.sessionId,
+      providerConversationId: session.providerConversationId,
+      status: "busy",
+      durationMs: 0,
+      promptPreview,
+      errorMessage: "Another turn is currently in progress for this session",
+    });
+    deps.jobManager.publishLogCreated(busyRow);
+
+    return {
+      ok: false,
+      status: 409,
+      code: "SESSION_BUSY",
+      message: "Another turn is currently in progress for this session.",
+    };
+  }
+
+  const jobHandle = deps.jobManager.tryAcquire({
+    id: params.requestId,
+    sourceId: params.sourceId,
+    sourceType: params.sourceType,
+    sourceFeature: params.sourceFeature,
+    providerInstanceId: instance.instanceId,
+    sessionId: session.sessionId,
+    maxDurationMs: deps.config.defaultTurnTimeoutMs,
+  });
+
+  if (!jobHandle) {
+    const busyRow = deps.db.insertRequestLog({
+      id: params.requestId,
+      sourceId: params.sourceId,
+      sourceType: params.sourceType,
+      sourceFeature: params.sourceFeature,
+      actorKey: params.actorKey,
+      providerInstanceId: instance.instanceId,
+      sessionId: session.sessionId,
+      providerConversationId: session.providerConversationId,
+      status: "busy",
+      durationMs: 0,
+      promptPreview,
+      errorMessage: "Server at maximum concurrent jobs",
+    });
+    deps.jobManager.publishLogCreated(busyRow);
+
+    return {
+      ok: false,
+      status: 429,
+      code: "BUSY",
+      message: "Connector is currently busy; please retry shortly.",
+    };
+  }
+
+  const turnId = crypto.randomUUID();
+  deps.db.insertSessionTurn({
+    id: turnId,
+    sessionId: session.sessionId,
+    requestId: params.requestId,
+    userPrompt: params.userPrompt,
+    assistantResponse: null,
+    status: "running",
+  });
+  jobHandle.setLiveTurn(turnId);
+
+  const wrappedPrompt = wrapUntrustedPrompt(params.userPrompt, {
+    generateTitle: params.generateTitle,
+  });
+
+  const sourceModel = resolveSourcePinnedModel(deps.config, params.sourceId, instance.driverKind);
+
+  const effectiveModel = resolveSourceEffectiveModel(
+    deps.config,
+    params.sourceId,
+    instance.driverKind,
+  );
+
+  const runDetachedTurn = async (): Promise<TurnCompletionResult> => {
+    const startedAt = performance.now();
+    const titleFilter = params.generateTitle ? new TitleStreamFilter() : undefined;
+    let providerDurationMs: number | undefined;
+    let finalStatus: RequestStatus = "success";
+    let terminalJobState: "completed" | "failed" | "cancelled" = "completed";
+    let exitCode: number | undefined;
+    let usage: Usage | undefined;
+    let errorCode: StreamErrorCode | undefined;
+    let errorMessage: string | undefined;
+    let stderrTail: string | undefined;
+    let providerConversationId = session.providerConversationId;
+    let assistantResponse = "";
+    let latestTitle: string | undefined = session.title ?? undefined;
+
+    try {
+      params.onEvent?.({
+        type: "meta",
+        requestId: params.requestId,
+        sessionId: session.sessionId,
+        provider: instance.instanceId,
+        ...(latestTitle ? { title: latestTitle } : {}),
+      });
+
+      jobHandle.markRunning();
+
+      for await (const event of instance.streamTurn({
+        wrappedPrompt,
+        profileDir: profile.dir,
+        settingsPath: profile.settingsPath,
+        providerConversationId: session.providerConversationId ?? undefined,
+        ...(sourceModel ? { model: sourceModel } : {}),
+        timeoutMs: deps.config.defaultTurnTimeoutMs,
+        maxOutputChars: deps.config.maxOutputChars,
+        signal: jobHandle.signal,
+        onPid: (pid) => jobHandle.attachPid(pid),
+      })) {
+        if (event.type === "conversation") {
+          providerConversationId = event.providerConversationId;
+          deps.db.updateSessionConversationId(session.sessionId, event.providerConversationId);
+        } else if (event.type === "delta") {
+          const visibleText = titleFilter ? titleFilter.push(event.text) : event.text;
+          if (visibleText.length > 0) {
+            assistantResponse += visibleText;
+            jobHandle.appendLiveResponse(visibleText);
+            params.onEvent?.({ type: "delta", text: visibleText });
+          }
+        } else if (event.type === "done") {
+          if (titleFilter) {
+            const flushed = titleFilter.flush();
+            if (flushed.trailingText.length > 0) {
+              assistantResponse += flushed.trailingText;
+              jobHandle.appendLiveResponse(flushed.trailingText);
+              params.onEvent?.({ type: "delta", text: flushed.trailingText });
+            }
+            if (flushed.title) {
+              latestTitle = flushed.title;
+              deps.db.updateSessionTitle(session.sessionId, flushed.title);
+            }
+          }
+          providerDurationMs = performance.now() - startedAt;
+          usage = event.usage;
+          exitCode = event.exitCode;
+          stderrTail = event.stderrTail;
+          finalStatus = "success";
+          terminalJobState = "completed";
+          params.onEvent?.({
+            type: "done",
+            sessionId: session.sessionId,
+            ...(latestTitle ? { title: latestTitle } : {}),
+            usage: event.usage,
+          });
+        } else if (event.type === "error") {
+          providerDurationMs = performance.now() - startedAt;
+          exitCode = event.exitCode;
+          errorCode = event.code;
+          errorMessage = event.message;
+          stderrTail = event.stderrTail;
+          if (event.code === "CANCELLED" || jobHandle.signal.aborted) {
+            finalStatus = "aborted";
+            terminalJobState = "cancelled";
+          } else {
+            finalStatus = "error";
+            terminalJobState = "failed";
+          }
+          params.onEvent?.({
+            type: "error",
+            code: event.code,
+            message: event.message,
+          });
+        }
+      }
+    } catch (error: unknown) {
+      providerDurationMs ??= performance.now() - startedAt;
+      finalStatus = jobHandle.signal.aborted ? "aborted" : "error";
+      terminalJobState = jobHandle.signal.aborted ? "cancelled" : "failed";
+      errorCode = jobHandle.signal.aborted ? "CANCELLED" : "PROVIDER_ERROR";
+      errorMessage = error instanceof Error ? error.message : String(error);
+      params.onEvent?.({
+        type: "error",
+        code: errorCode,
+        message: errorMessage,
+      });
+    } finally {
+      const durationMs = Math.max(
+        0,
+        Math.round(providerDurationMs ?? performance.now() - startedAt),
+      );
+
+      // Commit final turn & log BEFORE releasing the JobManager slot so polling never sees a gap.
+      deps.db.updateSessionTurn({
+        id: turnId,
+        assistantResponse: assistantResponse.length > 0 ? assistantResponse : null,
+        status: finalStatus,
+      });
+
+      const logRow = deps.db.insertRequestLog({
+        id: params.requestId,
+        sourceId: params.sourceId,
+        sourceType: params.sourceType,
+        sourceFeature: params.sourceFeature,
+        actorKey: params.actorKey,
+        providerInstanceId: instance.instanceId,
+        sessionId: session.sessionId,
+        providerConversationId,
+        status: finalStatus,
+        exitCode: exitCode ?? null,
+        durationMs,
+        inputTokens: usage?.inputTokens ?? null,
+        outputTokens: usage?.outputTokens ?? null,
+        promptPreview,
+        errorMessage: errorMessage ?? null,
+        stderrTail: stderrTail ?? null,
+      });
+      deps.jobManager.publishLogCreated(logRow);
+
+      jobHandle.finish(terminalJobState);
+      params.onFinish?.();
+
+      if (params.sourceType === "tunnel") {
+        if (finalStatus === "success") {
+          deps.securityGuard?.recordSuccess();
+        } else if (finalStatus === "error") {
+          if (errorMessage?.includes("output exceeded limit")) {
+            deps.securityGuard?.recordOutputLimitExceeded({
+              sourceId: params.sourceId,
+              actorKey: params.actorKey,
+              requestId: params.requestId,
+            });
+          } else {
+            deps.securityGuard?.recordProviderError({
+              sourceId: params.sourceId,
+              actorKey: params.actorKey,
+              requestId: params.requestId,
+              detail: errorMessage ?? "Provider execution failed",
+            });
+          }
+        }
+      }
+    }
+
+    return {
+      status: finalStatus,
+      sessionId: session.sessionId,
+      assistantResponse,
+      ...(latestTitle ? { title: latestTitle } : {}),
+      ...(usage ? { usage } : {}),
+      ...(errorCode ? { errorCode } : {}),
+      ...(errorMessage ? { errorMessage } : {}),
+    };
+  };
+
+  const completion = runDetachedTurn();
+  void completion.catch((err: unknown) => {
+    console.error("[one-connector] Unexpected detached turn failure:", err);
+  });
+
+  return {
+    ok: true,
+    sessionId: session.sessionId,
+    providerInstanceId: instance.instanceId,
+    effectiveModel,
+    completion,
+  };
 }
 
 export async function handleChatStreamRequest(
@@ -185,358 +660,42 @@ export async function handleChatStreamRequest(
     req = parsed.data;
   }
 
-  const promptPreview = req.userPrompt.slice(0, PROMPT_PREVIEW_MAX_CHARS);
-
-  let profile;
-  try {
-    profile = resolveGlobalProfile(deps.config.profilesDir);
-  } catch (error) {
-    if (error instanceof ProfileNotFoundError) {
-      return c.json({ error: error.message }, 404);
-    }
-    throw error;
-  }
-
-  if (req.systemContext && !profile.allowSystemContext) {
-    return c.json({ error: "Custom systemContext is not allowed" }, 400);
-  }
-
-  const instance = deps.registry.getInstance(req.provider);
-  if (!instance) {
-    return c.json({ error: `Unknown provider instance: ${req.provider}` }, 404);
-  }
-
-  if (req.sessionId && !instance.capabilities.sessionResume) {
-    return c.json(
-      { error: `Provider "${instance.instanceId}" does not support sessionResume` },
-      400,
-    );
-  }
-
-  let session;
-  try {
-    session = deps.db.resolveOrCreateSession({
-      requestedSessionId: req.sessionId,
-      fallbackSessionId: crypto.randomUUID(),
-      sourceId: source.sourceId,
-      actorKey,
-      providerInstanceId: instance.instanceId,
-    });
-  } catch (error) {
-    if (error instanceof SessionNotFoundError) {
-      const notFoundRow = deps.db.insertRequestLog({
-        id: requestId,
-        sourceId: source.sourceId,
-        sourceType: source.sourceType,
-        sourceFeature,
-        actorKey,
-        providerInstanceId: instance.instanceId,
-        sessionId: req.sessionId ?? null,
-        status: "error",
-        durationMs: 0,
-        promptPreview,
-        errorMessage: error.message,
-      });
-      deps.jobManager.publishLogCreated(notFoundRow);
-      return c.json(
-        {
-          type: "error",
-          code: "SESSION_NOT_FOUND",
-          message: error.message,
-        },
-        404,
-      );
-    }
-    if (error instanceof SessionScopeMismatchError) {
-      if (source.sourceType === "tunnel") {
-        deps.securityGuard?.recordSessionHijack({
-          sourceId: source.sourceId,
-          actorKey,
-          requestId,
-          sessionId: req.sessionId ?? "",
-        });
-      }
-      const blockedRow = deps.db.insertRequestLog({
-        id: requestId,
-        sourceId: source.sourceId,
-        sourceType: source.sourceType,
-        sourceFeature,
-        actorKey,
-        providerInstanceId: instance.instanceId,
-        sessionId: req.sessionId ?? null,
-        status: "blocked",
-        durationMs: 0,
-        promptPreview,
-        errorMessage: error.message,
-      });
-      deps.jobManager.publishLogCreated(blockedRow);
-      return c.json({ error: error.message }, 403);
-    }
-    throw error;
-  }
-
-  if (!req.sessionId && deps.config.maxSessionsPerUser > 0) {
-    const evicted = deps.db.evictExcessUserSessions({
-      sourceId: source.sourceId,
-      actorKey,
-      maxSessions: deps.config.maxSessionsPerUser,
-      excludeSessionIds: [...deps.jobManager.getActiveSessionIds(), session.sessionId],
-    });
-    if (evicted.length > 0) {
-      void deleteProviderConversations(deps.registry, evicted);
-    }
-  }
-
-  if (deps.jobManager.hasActiveJobForSession(session.sessionId)) {
-    const busyRow = deps.db.insertRequestLog({
-      id: requestId,
-      sourceId: source.sourceId,
-      sourceType: source.sourceType,
-      sourceFeature,
-      actorKey,
-      providerInstanceId: instance.instanceId,
-      sessionId: session.sessionId,
-      providerConversationId: session.providerConversationId,
-      status: "busy",
-      durationMs: 0,
-      promptPreview,
-      errorMessage: "Another turn is currently in progress for this session",
-    });
-    deps.jobManager.publishLogCreated(busyRow);
-
-    return c.json(
-      {
-        type: "error",
-        code: "SESSION_BUSY",
-        message: "Another turn is currently in progress for this session.",
-      },
-      409,
-    );
-  }
-
-  const jobHandle = deps.jobManager.tryAcquire({
-    id: requestId,
-    sourceId: source.sourceId,
-    sourceType: source.sourceType,
-    sourceFeature,
-    providerInstanceId: instance.instanceId,
-    sessionId: session.sessionId,
-    maxDurationMs: deps.config.defaultTurnTimeoutMs,
-  });
-
-  if (!jobHandle) {
-    const busyRow = deps.db.insertRequestLog({
-      id: requestId,
-      sourceId: source.sourceId,
-      sourceType: source.sourceType,
-      sourceFeature,
-      actorKey,
-      providerInstanceId: instance.instanceId,
-      sessionId: session.sessionId,
-      providerConversationId: session.providerConversationId,
-      status: "busy",
-      durationMs: 0,
-      promptPreview,
-      errorMessage: "Server at maximum concurrent jobs",
-    });
-    deps.jobManager.publishLogCreated(busyRow);
-
-    return c.json(
-      {
-        type: "error",
-        code: "BUSY",
-        message: "Connector is currently busy; please retry shortly.",
-      },
-      429,
-    );
-  }
-
-  const turnId = crypto.randomUUID();
-  deps.db.insertSessionTurn({
-    id: turnId,
-    sessionId: session.sessionId,
-    requestId,
-    userPrompt: req.userPrompt,
-    assistantResponse: null,
-    status: "running",
-  });
-  jobHandle.setLiveTurn(turnId);
-
-  const wrappedPrompt = wrapUntrustedPrompt(req.userPrompt, {
-    generateTitle: req.generateTitle,
-  });
   const requestSignal = c.req.raw.signal;
   const relay = new DetachedSseRelay(requestSignal.aborted);
 
-  const runDetachedTurn = async () => {
-    const startedAt = performance.now();
-    const titleFilter = req.generateTitle ? new TitleStreamFilter() : undefined;
-    let providerDurationMs: number | undefined;
-    let finalStatus: RequestStatus = "success";
-    let terminalJobState: "completed" | "failed" | "cancelled" = "completed";
-    let exitCode: number | undefined;
-    let usage: Usage | undefined;
-    let errorMessage: string | undefined;
-    let stderrTail: string | undefined;
-    let providerConversationId = session.providerConversationId;
-    let assistantResponse = "";
-    let latestTitle: string | undefined = session.title ?? undefined;
-
-    try {
-      relay.push({
-        type: "meta",
-        requestId,
-        sessionId: session.sessionId,
-        provider: instance.instanceId,
-        ...(latestTitle ? { title: latestTitle } : {}),
-      });
-
-      jobHandle.markRunning();
-
-      const sourceModel =
-        instance.driverKind === "antigravity" &&
-        deps.config.sourceModelMap &&
-        Object.hasOwn(deps.config.sourceModelMap, source.sourceId)
-          ? deps.config.sourceModelMap[source.sourceId]
-          : undefined;
-
-      for await (const event of instance.streamTurn({
-        wrappedPrompt,
-        profileDir: profile.dir,
-        settingsPath: profile.settingsPath,
-        providerConversationId: session.providerConversationId ?? undefined,
-        ...(sourceModel ? { model: sourceModel } : {}),
-        timeoutMs: deps.config.defaultTurnTimeoutMs,
-        maxOutputChars: deps.config.maxOutputChars,
-        signal: jobHandle.signal,
-        onPid: (pid) => jobHandle.attachPid(pid),
-      })) {
-        if (event.type === "conversation") {
-          providerConversationId = event.providerConversationId;
-          deps.db.updateSessionConversationId(session.sessionId, event.providerConversationId);
-        } else if (event.type === "delta") {
-          const visibleText = titleFilter ? titleFilter.push(event.text) : event.text;
-          if (visibleText.length > 0) {
-            assistantResponse += visibleText;
-            jobHandle.appendLiveResponse(visibleText);
-            relay.push({ type: "delta", text: visibleText });
-          }
-        } else if (event.type === "done") {
-          if (titleFilter) {
-            const flushed = titleFilter.flush();
-            if (flushed.trailingText.length > 0) {
-              assistantResponse += flushed.trailingText;
-              jobHandle.appendLiveResponse(flushed.trailingText);
-              relay.push({ type: "delta", text: flushed.trailingText });
-            }
-            if (flushed.title) {
-              latestTitle = flushed.title;
-              deps.db.updateSessionTitle(session.sessionId, flushed.title);
-            }
-          }
-          providerDurationMs = performance.now() - startedAt;
-          usage = event.usage;
-          exitCode = event.exitCode;
-          stderrTail = event.stderrTail;
-          finalStatus = "success";
-          terminalJobState = "completed";
-          relay.push({
-            type: "done",
-            sessionId: session.sessionId,
-            ...(latestTitle ? { title: latestTitle } : {}),
-            usage: event.usage,
-          });
-        } else if (event.type === "error") {
-          providerDurationMs = performance.now() - startedAt;
-          exitCode = event.exitCode;
-          errorMessage = event.message;
-          stderrTail = event.stderrTail;
-          if (event.code === "CANCELLED" || jobHandle.signal.aborted) {
-            finalStatus = "aborted";
-            terminalJobState = "cancelled";
-          } else {
-            finalStatus = "error";
-            terminalJobState = "failed";
-          }
-          relay.push({
-            type: "error",
-            code: event.code,
-            message: event.message,
-          });
-        }
-      }
-    } catch (error: unknown) {
-      providerDurationMs ??= performance.now() - startedAt;
-      finalStatus = jobHandle.signal.aborted ? "aborted" : "error";
-      terminalJobState = jobHandle.signal.aborted ? "cancelled" : "failed";
-      errorMessage = error instanceof Error ? error.message : String(error);
-      relay.push({
-        type: "error",
-        code: jobHandle.signal.aborted ? "CANCELLED" : "PROVIDER_ERROR",
-        message: errorMessage,
-      });
-    } finally {
-      const durationMs = Math.max(
-        0,
-        Math.round(providerDurationMs ?? performance.now() - startedAt),
-      );
-
-      // Commit final turn & log BEFORE releasing the JobManager slot so polling never sees a gap.
-      deps.db.updateSessionTurn({
-        id: turnId,
-        assistantResponse: assistantResponse.length > 0 ? assistantResponse : null,
-        status: finalStatus,
-      });
-
-      const logRow = deps.db.insertRequestLog({
-        id: requestId,
-        sourceId: source.sourceId,
-        sourceType: source.sourceType,
-        sourceFeature,
-        actorKey,
-        providerInstanceId: instance.instanceId,
-        sessionId: session.sessionId,
-        providerConversationId,
-        status: finalStatus,
-        exitCode: exitCode ?? null,
-        durationMs,
-        inputTokens: usage?.inputTokens ?? null,
-        outputTokens: usage?.outputTokens ?? null,
-        promptPreview,
-        errorMessage: errorMessage ?? null,
-        stderrTail: stderrTail ?? null,
-      });
-      deps.jobManager.publishLogCreated(logRow);
-
-      jobHandle.finish(terminalJobState);
-      relay.close();
-
-      if (source.sourceType === "tunnel") {
-        if (finalStatus === "success") {
-          deps.securityGuard?.recordSuccess();
-        } else if (finalStatus === "error") {
-          if (errorMessage?.includes("output exceeded limit")) {
-            deps.securityGuard?.recordOutputLimitExceeded({
-              sourceId: source.sourceId,
-              actorKey,
-              requestId,
-            });
-          } else {
-            deps.securityGuard?.recordProviderError({
-              sourceId: source.sourceId,
-              actorKey,
-              requestId,
-              detail: errorMessage ?? "Provider execution failed",
-            });
-          }
-        }
-      }
-    }
-  };
-
-  void runDetachedTurn().catch((err: unknown) => {
-    console.error("[one-connector] Unexpected detached turn failure:", err);
+  const started = startConnectorTurn(deps, {
+    requestId,
+    sourceId: source.sourceId,
+    sourceType: source.sourceType,
+    sourceFeature,
+    actorKey,
+    providerInstanceId: req.provider,
+    userPrompt: req.userPrompt,
+    sessionId: req.sessionId,
+    generateTitle: req.generateTitle,
+    hasSystemContext: Boolean(req.systemContext),
+    onEvent: (event) => relay.pushJson(event),
+    onFinish: () => relay.close(),
   });
+
+  if (!started.ok) {
+    relay.close();
+    if (
+      started.code === "SESSION_NOT_FOUND" ||
+      started.code === "SESSION_BUSY" ||
+      started.code === "BUSY"
+    ) {
+      return c.json(
+        {
+          type: "error",
+          code: started.code,
+          message: started.message,
+        },
+        started.status,
+      );
+    }
+    return c.json({ error: started.message }, started.status);
+  }
 
   return streamSSE(c, (stream) => relay.pump(stream, requestSignal));
 }

@@ -2,8 +2,11 @@ import crypto from "node:crypto";
 import type { MiddlewareHandler } from "hono";
 import { ChatStreamRequestSchema, type ChatStreamRequest } from "@one-connector/contracts";
 import { AuthError, type AuthService, type AuthenticatedSource } from "../auth.ts";
+import type { ConnectorConfig } from "../config.ts";
 import type { ConnectorDatabase } from "../db.ts";
 import type { JobManager } from "../jobManager.ts";
+import { buildOpenAIErrorBody, isOpenAICompatPath } from "../openaiCompat.ts";
+import { resolveSourceRateLimits } from "../sourcePolicy.ts";
 import type { SecurityGuard } from "./securityGuard.ts";
 
 export type TunnelVariables = {
@@ -35,13 +38,24 @@ export function createCutoffMiddleware(
 
     if (securityGuard.isCutoffActive()) {
       const state = securityGuard.getState();
+      const message = state.trippedReason
+        ? `Tunnel traffic is currently cut off: ${state.trippedReason}`
+        : "Tunnel traffic is currently cut off for safety review.";
+      if (isOpenAICompatPath(c.req.path)) {
+        return c.json(
+          buildOpenAIErrorBody({
+            message,
+            type: "server_error",
+            code: "cutoff",
+          }),
+          503,
+        );
+      }
       return c.json(
         {
           type: "error",
           code: "CUTOFF",
-          message: state.trippedReason
-            ? `Tunnel traffic is currently cut off: ${state.trippedReason}`
-            : "Tunnel traffic is currently cut off for safety review.",
+          message,
         },
         503,
       );
@@ -67,23 +81,40 @@ export function createAuthMiddleware(
       const message = error instanceof AuthError ? error.message : "Authentication failed";
       const statusCode = error instanceof AuthError ? error.statusCode : 401;
       deps.securityGuard.recordAuthFailure({ requestId, detail: message });
+      if (isOpenAICompatPath(c.req.path)) {
+        return c.json(
+          buildOpenAIErrorBody({
+            message,
+            type: statusCode === 403 ? "permission_error" : "authentication_error",
+            code: statusCode === 403 ? "forbidden" : "invalid_api_key",
+          }),
+          statusCode,
+        );
+      }
       return c.json({ error: message }, statusCode);
     }
   };
 }
 
 export function createRequestGuardMiddleware(
-  deps: Pick<SecurityMiddlewareDeps, "db" | "jobManager" | "securityGuard">,
+  deps: Pick<SecurityMiddlewareDeps, "db" | "jobManager" | "securityGuard"> & {
+    readonly config?: ConnectorConfig;
+  },
 ): MiddlewareHandler<{ Variables: TunnelVariables }> {
   return async (c, next) => {
     const requestId = c.get("requestId");
     const source = c.get("source");
     const sourceFeature = c.req.header("x-source-feature")?.trim().slice(0, 64) || null;
+    const sourceRateLimits = deps.config
+      ? resolveSourceRateLimits(deps.config, source.sourceId)
+      : undefined;
 
     const actor = deps.securityGuard.resolveActor({
       sourceId: source.sourceId,
       endUserId: c.req.header("x-end-user-id"),
       endUserIp: c.req.header("x-end-user-ip"),
+      userRateLimitMaxOverride: sourceRateLimits?.userRateLimitMax,
+      sourceFallbackRateLimitMaxOverride: sourceRateLimits?.sourceFallbackRateLimitMax,
     });
     c.set("actorKey", actor.actorKey);
 

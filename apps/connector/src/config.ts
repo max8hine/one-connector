@@ -1,5 +1,19 @@
 import path from "node:path";
+import type { AlertChannelFormat } from "@one-connector/contracts";
 import { type AgyEffort, AgyEffortSchema } from "@one-connector/provider-antigravity";
+
+export interface SourceRateLimitOverride {
+  readonly userRateLimitMax?: number;
+  readonly sourceFallbackRateLimitMax?: number;
+}
+
+export interface AlertConfig {
+  readonly webhookUrl: string;
+  readonly format: AlertChannelFormat;
+  readonly cooldownMs: number;
+  readonly authFailAlertThreshold: number;
+  readonly telegramChatId?: string;
+}
 
 export interface SecurityConfig {
   readonly actorHashSecret: string;
@@ -36,13 +50,22 @@ export interface ConnectorConfig {
   readonly cfAccessAud?: string;
   readonly sourceMap: Readonly<Record<string, string>>;
   readonly sourceModelMap?: Readonly<Record<string, string>>;
+  readonly sourceClaudeModelMap?: Readonly<Record<string, string>>;
+  readonly sourceProfileMap?: Readonly<Record<string, string>>;
+  readonly sourceRateLimitMap?: Readonly<Record<string, SourceRateLimitOverride>>;
   readonly agyBinaryPath?: string;
   readonly agyDefaultModel?: string;
   readonly agyAllowedModels?: readonly string[];
   readonly agyEffort?: AgyEffort;
   readonly agyHome?: string;
+  readonly enableClaudeProvider?: boolean;
+  readonly claudeBinaryPath?: string;
+  readonly claudeDefaultModel?: string;
+  readonly claudeAllowedModels?: readonly string[];
+  readonly claudeHome?: string;
   readonly enableMockProvider: boolean;
   readonly security?: SecurityConfig;
+  readonly alerts?: AlertConfig;
 }
 
 function parseIntEnv(value: string | undefined, fallback: number): number {
@@ -57,11 +80,11 @@ function parseNonNegativeIntEnv(value: string | undefined, fallback: number): nu
   return Number.isFinite(parsed) && parsed >= 0 ? parsed : fallback;
 }
 
-function parseSourceMap(raw: string | undefined): Record<string, string> {
+function parseStringMap(raw: string | undefined, envName: string): Record<string, string> {
   if (!raw || raw.trim().length === 0) return {};
   const parsed: unknown = JSON.parse(raw);
   if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-    throw new Error("SOURCE_MAP must be a JSON object mapping client IDs to source labels");
+    throw new Error(`${envName} must be a JSON object mapping keys to non-empty strings`);
   }
   const result: Record<string, string> = {};
   for (const [k, v] of Object.entries(parsed)) {
@@ -72,19 +95,98 @@ function parseSourceMap(raw: string | undefined): Record<string, string> {
   return result;
 }
 
-function parseSourceModelMap(raw: string | undefined): Record<string, string> {
+function parseSourceRateLimitMap(raw: string | undefined): Record<string, SourceRateLimitOverride> {
   if (!raw || raw.trim().length === 0) return {};
   const parsed: unknown = JSON.parse(raw);
   if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-    throw new Error("SOURCE_MODEL_MAP must be a JSON object mapping source IDs to model names");
+    throw new Error("SOURCE_RATE_LIMIT_MAP must be a JSON object mapping source IDs to limits");
   }
-  const result: Record<string, string> = {};
-  for (const [k, v] of Object.entries(parsed)) {
-    if (typeof v === "string" && v.trim().length > 0) {
-      result[k.trim()] = v.trim();
+  const result: Record<string, SourceRateLimitOverride> = {};
+  for (const [sourceId, value] of Object.entries(parsed)) {
+    if (typeof value === "number" && Number.isInteger(value) && value > 0) {
+      result[sourceId.trim()] = { userRateLimitMax: value };
+      continue;
     }
+    if (typeof value === "object" && value !== null && !Array.isArray(value)) {
+      const rec = value as Record<string, unknown>;
+      const userMax =
+        typeof rec.userRateLimitMax === "number" &&
+        Number.isInteger(rec.userRateLimitMax) &&
+        rec.userRateLimitMax > 0
+          ? rec.userRateLimitMax
+          : undefined;
+      const fallbackMax =
+        typeof rec.sourceFallbackRateLimitMax === "number" &&
+        Number.isInteger(rec.sourceFallbackRateLimitMax) &&
+        rec.sourceFallbackRateLimitMax > 0
+          ? rec.sourceFallbackRateLimitMax
+          : undefined;
+      if (userMax !== undefined || fallbackMax !== undefined) {
+        result[sourceId.trim()] = {
+          ...(userMax !== undefined ? { userRateLimitMax: userMax } : {}),
+          ...(fallbackMax !== undefined ? { sourceFallbackRateLimitMax: fallbackMax } : {}),
+        };
+      }
+      continue;
+    }
+    throw new Error(
+      `Invalid SOURCE_RATE_LIMIT_MAP[${sourceId}]: expected positive integer or { userRateLimitMax?, sourceFallbackRateLimitMax? }`,
+    );
   }
   return result;
+}
+
+function detectAlertFormat(
+  webhookUrl: string,
+  explicitFormat: string | undefined,
+): AlertChannelFormat {
+  const normalized = explicitFormat?.trim().toLowerCase();
+  if (
+    normalized === "generic" ||
+    normalized === "discord" ||
+    normalized === "slack" ||
+    normalized === "telegram"
+  ) {
+    return normalized;
+  }
+  const lower = webhookUrl.toLowerCase();
+  if (lower.includes("discord.com/api/webhooks") || lower.includes("discordapp.com/api/webhooks")) {
+    return "discord";
+  }
+  if (lower.includes("hooks.slack.com/")) {
+    return "slack";
+  }
+  if (lower.includes("api.telegram.org/")) {
+    return "telegram";
+  }
+  return "generic";
+}
+
+function parseAlertConfig(
+  env: Readonly<Record<string, string | undefined>>,
+): AlertConfig | undefined {
+  const webhookUrl = env.ALERT_WEBHOOK_URL?.trim();
+  if (!webhookUrl) return undefined;
+
+  let parsedUrl: URL;
+  try {
+    parsedUrl = new URL(webhookUrl);
+  } catch {
+    throw new Error(`Invalid ALERT_WEBHOOK_URL: must be a valid http(s) URL`);
+  }
+  if (parsedUrl.protocol !== "https:" && parsedUrl.protocol !== "http:") {
+    throw new Error(
+      `Invalid ALERT_WEBHOOK_URL protocol (${parsedUrl.protocol}): must be http or https`,
+    );
+  }
+
+  return {
+    webhookUrl,
+    format: detectAlertFormat(webhookUrl, env.ALERT_WEBHOOK_FORMAT),
+    cooldownMs: parseIntEnv(env.ALERT_COOLDOWN_MS, 60_000),
+    authFailAlertThreshold: parseIntEnv(env.ALERT_AUTH_FAIL_THRESHOLD, 3),
+    telegramChatId: env.ALERT_TELEGRAM_CHAT_ID?.trim() || undefined,
+  };
 }
 
 function parseAllowedModels(raw: string | undefined): readonly string[] | undefined {
@@ -118,9 +220,35 @@ export function loadConfig(
   const agyDefaultModel = env.AGY_DEFAULT_MODEL?.trim() || undefined;
   const agyAllowedModels = parseAllowedModels(env.AGY_ALLOWED_MODELS);
   const agyEffort = parseAgyEffort(env.AGY_EFFORT);
-  const sourceModelMap = parseSourceModelMap(env.SOURCE_MODEL_MAP);
+  const sourceModelMap = parseStringMap(env.SOURCE_MODEL_MAP, "SOURCE_MODEL_MAP");
+  const sourceClaudeModelMap = parseStringMap(
+    env.SOURCE_CLAUDE_MODEL_MAP,
+    "SOURCE_CLAUDE_MODEL_MAP",
+  );
+  const sourceProfileMap = parseStringMap(env.SOURCE_PROFILE_MAP, "SOURCE_PROFILE_MAP");
+  const sourceRateLimitMap = parseSourceRateLimitMap(env.SOURCE_RATE_LIMIT_MAP);
   const rawAgyHome = env.AGY_HOME?.trim();
   const agyHome = rawAgyHome ? path.resolve(repoRoot, rawAgyHome) : undefined;
+  const enableClaudeProvider = env.ENABLE_CLAUDE_PROVIDER === "true";
+  const claudeDefaultModel = env.CLAUDE_DEFAULT_MODEL?.trim() || undefined;
+  const claudeAllowedModels = parseAllowedModels(env.CLAUDE_ALLOWED_MODELS);
+  const rawClaudeHome = env.CLAUDE_HOME?.trim();
+  const claudeHome = rawClaudeHome ? path.resolve(repoRoot, rawClaudeHome) : undefined;
+
+  if (claudeAllowedModels && enableClaudeProvider) {
+    if (!claudeDefaultModel || !claudeAllowedModels.includes(claudeDefaultModel)) {
+      throw new Error(
+        `CLAUDE_DEFAULT_MODEL (${claudeDefaultModel ?? "unset"}) must be one of CLAUDE_ALLOWED_MODELS (${claudeAllowedModels.join(", ")})`,
+      );
+    }
+    for (const [sourceId, model] of Object.entries(sourceClaudeModelMap)) {
+      if (!claudeAllowedModels.includes(model)) {
+        throw new Error(
+          `SOURCE_CLAUDE_MODEL_MAP[${sourceId}] (${model}) must be one of CLAUDE_ALLOWED_MODELS (${claudeAllowedModels.join(", ")})`,
+        );
+      }
+    }
+  }
 
   if (agyAllowedModels) {
     if (!agyDefaultModel || !agyAllowedModels.includes(agyDefaultModel)) {
@@ -169,14 +297,23 @@ export function loadConfig(
     tunnelApiKey: env.TUNNEL_API_KEY || undefined,
     cfAccessTeamDomain: env.CF_ACCESS_TEAM_DOMAIN || undefined,
     cfAccessAud: env.CF_ACCESS_AUD || undefined,
-    sourceMap: parseSourceMap(env.SOURCE_MAP),
+    sourceMap: parseStringMap(env.SOURCE_MAP, "SOURCE_MAP"),
     sourceModelMap,
+    sourceClaudeModelMap,
+    sourceProfileMap,
+    sourceRateLimitMap,
     agyBinaryPath: env.AGY_BINARY_PATH || undefined,
     agyDefaultModel,
     agyAllowedModels,
     agyEffort,
     agyHome,
+    enableClaudeProvider,
+    claudeBinaryPath: env.CLAUDE_BINARY_PATH || undefined,
+    claudeDefaultModel,
+    claudeAllowedModels,
+    claudeHome,
     enableMockProvider: env.ENABLE_MOCK_PROVIDER === "true",
+    alerts: parseAlertConfig(env),
     security: {
       actorHashSecret: env.ACTOR_HASH_SECRET?.trim() || localApiKey || "one-connector-actor-salt",
       userRateLimitMax: parseIntEnv(env.USER_RATE_LIMIT_MAX, 20),
