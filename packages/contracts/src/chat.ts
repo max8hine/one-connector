@@ -7,6 +7,13 @@ import {
 } from "./identifiers.ts";
 
 export const MAX_SESSION_TITLE_CHARS = 60;
+export const MAX_FOLLOW_UPS_COUNT = 3;
+export const MAX_FOLLOW_UP_CHARS = 120;
+
+export const FollowUpsSchema = z
+  .array(z.string().trim().min(1).max(MAX_FOLLOW_UP_CHARS))
+  .min(1)
+  .max(MAX_FOLLOW_UPS_COUNT);
 
 export function createChatStreamRequestSchema(maxUserPromptChars = MAX_USER_PROMPT_CHARS) {
   return z.object({
@@ -18,6 +25,7 @@ export function createChatStreamRequestSchema(maxUserPromptChars = MAX_USER_PROM
       .max(maxUserPromptChars, `userPrompt must be at most ${maxUserPromptChars} characters`),
     sessionId: SessionIdSchema.optional(),
     generateTitle: z.boolean().optional(),
+    generateFollowUps: z.boolean().optional(),
     systemContext: z
       .string()
       .trim()
@@ -73,6 +81,7 @@ export const StreamDoneEventSchema = z.object({
   type: z.literal("done"),
   sessionId: SessionIdSchema,
   title: z.string().min(1).max(80).optional(),
+  followUps: FollowUpsSchema.optional(),
   usage: UsageSchema.optional(),
 });
 
@@ -106,6 +115,7 @@ export const SessionTurnSchema = z.object({
   requestId: z.string().min(1),
   userPrompt: z.string(),
   assistantResponse: z.string().nullable(),
+  followUps: FollowUpsSchema.optional(),
   status: SessionTurnStatusSchema,
   createdAt: z.string(),
 });

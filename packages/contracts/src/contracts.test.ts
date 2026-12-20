@@ -3,6 +3,7 @@ import {
   ChatStreamRequestSchema,
   ImageGenerateErrorResponseSchema,
   ImageGenerateRequestSchema,
+  MAX_FOLLOW_UP_CHARS,
   MAX_USER_PROMPT_CHARS,
   OpenAIChatCompletionChunkSchema,
   OpenAIChatCompletionRequestSchema,
@@ -22,16 +23,18 @@ describe("ChatStreamRequestSchema", () => {
     expect(parsed.success).toBe(true);
   });
 
-  it("accepts optional generateTitle and UUID sessionId", () => {
+  it("accepts optional generateTitle, generateFollowUps, and UUID sessionId", () => {
     const parsed = ChatStreamRequestSchema.safeParse({
       provider: "antigravity",
       userPrompt: "Summarize our previous notes",
       sessionId: "11111111-2222-4333-8444-555555555555",
       generateTitle: true,
+      generateFollowUps: true,
     });
     expect(parsed.success).toBe(true);
     if (parsed.success) {
       expect(parsed.data.generateTitle).toBe(true);
+      expect(parsed.data.generateFollowUps).toBe(true);
     }
   });
 
@@ -96,9 +99,42 @@ describe("StreamEventSchema", () => {
         type: "done",
         sessionId,
         title: "Opening Hours · Pricing",
+        followUps: ["What are your weekend hours?", "Do you offer group discounts?"],
         usage: { inputTokens: 10, outputTokens: 20 },
       }).success,
     ).toBe(true);
+
+    expect(
+      StreamEventSchema.safeParse({
+        type: "done",
+        sessionId,
+        followUps: [],
+      }).success,
+    ).toBe(false);
+
+    expect(
+      StreamEventSchema.safeParse({
+        type: "done",
+        sessionId,
+        followUps: ["One", "Two", "Three", "Four"],
+      }).success,
+    ).toBe(false);
+
+    expect(
+      StreamEventSchema.safeParse({
+        type: "done",
+        sessionId,
+        followUps: ["   "],
+      }).success,
+    ).toBe(false);
+
+    expect(
+      StreamEventSchema.safeParse({
+        type: "done",
+        sessionId,
+        followUps: ["a".repeat(MAX_FOLLOW_UP_CHARS + 1)],
+      }).success,
+    ).toBe(false);
 
     expect(
       StreamEventSchema.safeParse({
@@ -135,8 +171,16 @@ describe("SessionDetailResponseSchema", () => {
           requestId: "req-1",
           userPrompt: "How do tunnels work?",
           assistantResponse: "Cloudflare Tunnels create outbound-only connections.",
+          followUps: ["How does Access protect a tunnel?", "Can tunnels run as a service?"],
           status: "success",
           createdAt: "2026-12-17 04:01:00",
+        },
+        {
+          requestId: "req-2",
+          userPrompt: "Thanks!",
+          assistantResponse: "You're welcome.",
+          status: "success",
+          createdAt: "2026-12-17 04:02:00",
         },
       ],
     });

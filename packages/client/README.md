@@ -32,9 +32,12 @@ const client = new OneConnectorClient({
 const result = await client.streamChat({
   userPrompt: "Hello!",
   endUserId: "user-123",
+  generateTitle: true,
+  generateFollowUps: true,
   onMeta: ({ sessionId }) => console.log("session:", sessionId),
   onDelta: (text) => process.stdout.write(text),
 });
+console.log(result.title, result.followUps);
 ```
 
 ## License

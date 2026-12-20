@@ -209,6 +209,7 @@ export class OneConnectorClient {
           sessionId: detail.sessionId,
           text: latestText || emitted,
           title: detail.title ?? undefined,
+          ...(latestTurn?.followUps ? { followUps: latestTurn.followUps } : {}),
           recovered: true,
         };
       }
@@ -227,6 +228,7 @@ export class OneConnectorClient {
     let activeSessionId = options.sessionId;
     let collectedText = "";
     let latestTitle: string | undefined;
+    let followUps: string[] | undefined;
     let usage: Usage | undefined;
     let sawDone = false;
 
@@ -239,6 +241,7 @@ export class OneConnectorClient {
         userPrompt: options.userPrompt,
         ...(options.sessionId ? { sessionId: options.sessionId } : {}),
         ...(options.generateTitle ? { generateTitle: true } : {}),
+        ...(options.generateFollowUps ? { generateFollowUps: true } : {}),
       }),
     });
 
@@ -267,6 +270,7 @@ export class OneConnectorClient {
           sawDone = true;
           activeSessionId = event.sessionId;
           if (event.title) latestTitle = event.title;
+          if (event.followUps) followUps = event.followUps;
           if (event.usage) usage = event.usage;
           options.onDone?.(event);
         } else if (event.type === "error") {
@@ -304,6 +308,7 @@ export class OneConnectorClient {
       sessionId: activeSessionId,
       text: collectedText,
       title: latestTitle,
+      ...(followUps ? { followUps } : {}),
       usage,
       recovered: false,
     };

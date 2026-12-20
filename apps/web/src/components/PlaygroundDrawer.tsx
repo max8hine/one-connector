@@ -29,7 +29,9 @@ export function PlaygroundDrawer({
   const [provider, setProvider] = useState(defaultProvider);
   const [sessionId, setSessionId] = useState(initialSessionId);
   const [generateTitle, setGenerateTitle] = useState(true);
+  const [generateFollowUps, setGenerateFollowUps] = useState(true);
   const [sessionTitle, setSessionTitle] = useState<string | null>(null);
+  const [followUps, setFollowUps] = useState<string[]>([]);
   const [userPrompt, setUserPrompt] = useState("");
   const [output, setOutput] = useState("");
   const [metaText, setMetaText] = useState<string | null>(null);
@@ -47,6 +49,7 @@ export function PlaygroundDrawer({
     abortRef.current = controller;
     setRunning(true);
     setOutput("");
+    setFollowUps([]);
     setErrorText(null);
     setMetaText(null);
 
@@ -57,6 +60,7 @@ export function PlaygroundDrawer({
           userPrompt: userPrompt.trim(),
           sessionId: sessionId.trim() || undefined,
           generateTitle,
+          generateFollowUps,
         },
         {
           signal: controller.signal,
@@ -70,6 +74,7 @@ export function PlaygroundDrawer({
               setOutput((prev) => prev + event.text);
             } else if (event.type === "done") {
               if (event.title) setSessionTitle(event.title);
+              setFollowUps(event.followUps ?? []);
               const usage = event.usage
                 ? ` • tokens ${event.usage.inputTokens ?? 0} in / ${event.usage.outputTokens ?? 0} out`
                 : "";
@@ -141,15 +146,27 @@ export function PlaygroundDrawer({
               </select>
             </label>
 
-            <label className="flex cursor-pointer items-center gap-2 rounded-md border border-zinc-300 bg-zinc-50 px-2.5 py-1.5 text-xs text-zinc-700 transition hover:bg-zinc-100">
-              <input
-                type="checkbox"
-                checked={generateTitle}
-                onChange={(e) => setGenerateTitle(e.target.checked)}
-                className="h-3.5 w-3.5 accent-emerald-600"
-              />
-              <span>Generate title (LLM)</span>
-            </label>
+            <div className="flex flex-col gap-1.5">
+              <label className="flex cursor-pointer items-center gap-2 rounded-md border border-zinc-300 bg-zinc-50 px-2.5 py-1.5 text-xs text-zinc-700 transition hover:bg-zinc-100">
+                <input
+                  type="checkbox"
+                  checked={generateTitle}
+                  onChange={(e) => setGenerateTitle(e.target.checked)}
+                  className="h-3.5 w-3.5 accent-emerald-600"
+                />
+                <span>Generate title (LLM)</span>
+              </label>
+
+              <label className="flex cursor-pointer items-center gap-2 rounded-md border border-zinc-300 bg-zinc-50 px-2.5 py-1.5 text-xs text-zinc-700 transition hover:bg-zinc-100">
+                <input
+                  type="checkbox"
+                  checked={generateFollowUps}
+                  onChange={(e) => setGenerateFollowUps(e.target.checked)}
+                  className="h-3.5 w-3.5 accent-emerald-600"
+                />
+                <span>Generate follow-ups (LLM)</span>
+              </label>
+            </div>
           </div>
 
           <label className="flex flex-col gap-1 text-xs font-medium text-zinc-600">
@@ -161,6 +178,7 @@ export function PlaygroundDrawer({
                   onClick={() => {
                     setSessionId("");
                     setSessionTitle(null);
+                    setFollowUps([]);
                   }}
                   className="text-[11px] font-medium text-sky-700 hover:underline"
                 >
@@ -233,6 +251,26 @@ export function PlaygroundDrawer({
           <pre className="min-h-40 whitespace-pre-wrap rounded-lg border border-zinc-200 bg-white p-3.5 font-mono text-xs leading-relaxed text-zinc-800 shadow-xs">
             {output || (running ? "Waiting for stream deltas..." : "No output yet.")}
           </pre>
+
+          {followUps.length > 0 && (
+            <div className="mt-4">
+              <div className="mb-1.5 text-[11px] font-medium text-zinc-500">
+                Suggested follow-ups
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {followUps.map((prompt) => (
+                  <button
+                    key={prompt}
+                    type="button"
+                    onClick={() => setUserPrompt(prompt)}
+                    className="rounded-full border border-emerald-200 bg-emerald-50 px-2.5 py-1 text-left text-xs text-emerald-900 transition hover:border-emerald-300 hover:bg-emerald-100"
+                  >
+                    {prompt}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
         </div>
       </div>
     </div>

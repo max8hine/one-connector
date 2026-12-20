@@ -161,6 +161,7 @@ export class OneConnectorClient {
                     sessionId: detail.sessionId,
                     text: latestText || emitted,
                     title: detail.title ?? undefined,
+                    ...(latestTurn?.followUps ? { followUps: latestTurn.followUps } : {}),
                     recovered: true,
                 };
             }
@@ -176,6 +177,7 @@ export class OneConnectorClient {
         let activeSessionId = options.sessionId;
         let collectedText = "";
         let latestTitle;
+        let followUps;
         let usage;
         let sawDone = false;
         const res = await this.#fetchImpl(`${this.#baseUrl}/v1/chat/stream`, {
@@ -187,6 +189,7 @@ export class OneConnectorClient {
                 userPrompt: options.userPrompt,
                 ...(options.sessionId ? { sessionId: options.sessionId } : {}),
                 ...(options.generateTitle ? { generateTitle: true } : {}),
+                ...(options.generateFollowUps ? { generateFollowUps: true } : {}),
             }),
         });
         if (!res.ok) {
@@ -216,6 +219,8 @@ export class OneConnectorClient {
                     activeSessionId = event.sessionId;
                     if (event.title)
                         latestTitle = event.title;
+                    if (event.followUps)
+                        followUps = event.followUps;
                     if (event.usage)
                         usage = event.usage;
                     options.onDone?.(event);
@@ -251,6 +256,7 @@ export class OneConnectorClient {
             sessionId: activeSessionId,
             text: collectedText,
             title: latestTitle,
+            ...(followUps ? { followUps } : {}),
             usage,
             recovered: false,
         };

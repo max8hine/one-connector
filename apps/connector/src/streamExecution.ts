@@ -13,7 +13,7 @@ import {
 import {
   ProfileNotFoundError,
   type ProviderRegistry,
-  TitleStreamFilter,
+  ResponseMetadataFilter,
   wrapUntrustedPrompt,
 } from "@one-connector/provider-core";
 import type { ConnectorConfig } from "./config.ts";
@@ -172,6 +172,7 @@ export interface TurnCompletionResult {
   readonly sessionId: string;
   readonly assistantResponse: string;
   readonly title?: string;
+  readonly followUps?: readonly string[];
   readonly usage?: Usage;
   readonly errorCode?: StreamErrorCode;
   readonly errorMessage?: string;
@@ -198,6 +199,7 @@ export interface StartConnectorTurnParams {
   readonly promptPreview?: string;
   readonly sessionId?: string;
   readonly generateTitle?: boolean;
+  readonly generateFollowUps?: boolean;
   readonly hasSystemContext?: boolean;
   readonly onEvent?: (event: StreamEvent) => void;
   readonly onFinish?: () => void;
@@ -420,6 +422,7 @@ export function startConnectorTurn(
 
   const wrappedPrompt = wrapUntrustedPrompt(params.userPrompt, {
     generateTitle: params.generateTitle,
+    generateFollowUps: params.generateFollowUps,
   });
 
   const sourceModel = resolveSourcePinnedModel(
@@ -438,7 +441,13 @@ export function startConnectorTurn(
 
   const runDetachedTurn = async (): Promise<TurnCompletionResult> => {
     const startedAt = performance.now();
-    const titleFilter = params.generateTitle ? new TitleStreamFilter() : undefined;
+    const metadataFilter =
+      params.generateTitle || params.generateFollowUps
+        ? new ResponseMetadataFilter({
+            extractTitle: params.generateTitle,
+            extractFollowUps: params.generateFollowUps,
+          })
+        : undefined;
     let providerDurationMs: number | undefined;
     let finalStatus: RequestStatus = "success";
     let terminalJobState: "completed" | "failed" | "cancelled" = "completed";
@@ -450,6 +459,7 @@ export function startConnectorTurn(
     let providerConversationId = session.providerConversationId;
     let assistantResponse = "";
     let latestTitle: string | undefined = session.title ?? undefined;
+    let followUps: string[] | undefined;
 
     try {
       params.onEvent?.({
@@ -477,15 +487,15 @@ export function startConnectorTurn(
           providerConversationId = event.providerConversationId;
           deps.db.updateSessionConversationId(session.sessionId, event.providerConversationId);
         } else if (event.type === "delta") {
-          const visibleText = titleFilter ? titleFilter.push(event.text) : event.text;
+          const visibleText = metadataFilter ? metadataFilter.push(event.text) : event.text;
           if (visibleText.length > 0) {
             assistantResponse += visibleText;
             jobHandle.appendLiveResponse(visibleText);
             params.onEvent?.({ type: "delta", text: visibleText });
           }
         } else if (event.type === "done") {
-          if (titleFilter) {
-            const flushed = titleFilter.flush();
+          if (metadataFilter) {
+            const flushed = metadataFilter.flush();
             if (flushed.trailingText.length > 0) {
               assistantResponse += flushed.trailingText;
               jobHandle.appendLiveResponse(flushed.trailingText);
@@ -494,6 +504,9 @@ export function startConnectorTurn(
             if (flushed.title) {
               latestTitle = flushed.title;
               deps.db.updateSessionTitle(session.sessionId, flushed.title);
+            }
+            if (flushed.followUps) {
+              followUps = flushed.followUps;
             }
           }
           providerDurationMs = performance.now() - startedAt;
@@ -506,6 +519,7 @@ export function startConnectorTurn(
             type: "done",
             sessionId: session.sessionId,
             ...(latestTitle ? { title: latestTitle } : {}),
+            ...(followUps ? { followUps } : {}),
             usage: event.usage,
           });
         } else if (event.type === "error") {
@@ -549,6 +563,7 @@ export function startConnectorTurn(
       deps.db.updateSessionTurn({
         id: turnId,
         assistantResponse: assistantResponse.length > 0 ? assistantResponse : null,
+        followUps: finalStatus === "success" ? (followUps ?? null) : null,
         status: finalStatus,
       });
 
@@ -602,6 +617,7 @@ export function startConnectorTurn(
       sessionId: session.sessionId,
       assistantResponse,
       ...(latestTitle ? { title: latestTitle } : {}),
+      ...(followUps ? { followUps } : {}),
       ...(usage ? { usage } : {}),
       ...(errorCode ? { errorCode } : {}),
       ...(errorMessage ? { errorMessage } : {}),
@@ -682,6 +698,7 @@ export async function handleChatStreamRequest(
     userPrompt: req.userPrompt,
     sessionId: req.sessionId,
     generateTitle: req.generateTitle,
+    generateFollowUps: req.generateFollowUps,
     hasSystemContext: Boolean(req.systemContext),
     onEvent: (event) => relay.pushJson(event),
     onFinish: () => relay.close(),

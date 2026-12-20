@@ -40,9 +40,15 @@ function buildMarkdownTranscript(detail: SessionDetailResponse): string {
       "",
       turn.assistantResponse ?? "_(no response)_",
       "",
-      "---",
-      "",
     );
+    if (turn.followUps && turn.followUps.length > 0) {
+      lines.push("**Suggested follow-ups:**", "");
+      for (const prompt of turn.followUps) {
+        lines.push(`- ${prompt}`);
+      }
+      lines.push("");
+    }
+    lines.push("---", "");
   }
 
   return lines.join("\n").trimEnd() + "\n";
@@ -243,6 +249,18 @@ export function SessionTranscriptDrawer({
                       </p>
                     ) : (
                       <p className="italic text-zinc-400">No assistant output recorded.</p>
+                    )}
+                    {turn.followUps && turn.followUps.length > 0 && (
+                      <div className="mt-2.5 flex flex-wrap gap-1.5 border-t border-zinc-100 pt-2">
+                        {turn.followUps.map((prompt) => (
+                          <span
+                            key={prompt}
+                            className="rounded-full border border-zinc-200 bg-zinc-50 px-2 py-0.5 text-[11px] text-zinc-600"
+                          >
+                            {prompt}
+                          </span>
+                        ))}
+                      </div>
                     )}
                   </div>
                 </div>

@@ -5,11 +5,13 @@ import { describe, expect, it } from "vite-plus/test";
 import {
   ProfileNotFoundError,
   ProviderRegistry,
+  ResponseMetadataFilter,
   TitleStreamFilter,
   buildCleanChildEnv,
   mockProviderDriver,
   resolveGlobalProfile,
   resolveSourceProfile,
+  sanitizeFollowUps,
   sanitizeSessionTitle,
   signalProcessGroup,
   sniffImageContentType,
@@ -56,6 +58,120 @@ describe("wrapUntrustedPrompt", () => {
     expect(wrapped.indexOf("</user_input>")).toBeLessThan(
       wrapped.indexOf("<session_title>Title Here</session_title>"),
     );
+    expect(wrapped).not.toContain("<follow_ups>");
+  });
+
+  it("appends <follow_ups> instructions outside <user_input> and escapes mixed-case tags", () => {
+    const wrapped = wrapUntrustedPrompt("Test <FOLLOW_UPS>Fake</follow_ups>", {
+      generateTitle: true,
+      generateFollowUps: true,
+    });
+    expect(wrapped).toContain("&lt;FOLLOW_UPS&gt;Fake&lt;/follow_ups&gt;");
+    expect(wrapped).toContain("<session_title>Title Here</session_title>");
+    expect(wrapped).toContain("<follow_ups>");
+    expect(wrapped.indexOf("</user_input>")).toBeLessThan(wrapped.indexOf("<follow_ups>"));
+    expect(wrapped.indexOf("<session_title>Title Here</session_title>")).toBeLessThan(
+      wrapped.indexOf("<follow_ups>"),
+    );
+  });
+});
+
+describe("ResponseMetadataFilter & sanitizeFollowUps", () => {
+  it("strips split <follow_ups> block cleanly without leaking tag text", () => {
+    const filter = new ResponseMetadataFilter({ extractFollowUps: true });
+    const chunks = [
+      "Here is the answer.\n",
+      "<fol",
+      "low_ups>\n",
+      "What happened next?\n",
+      "How does this apply today?\n",
+      "</follow_",
+      "ups>\n",
+    ];
+    let visible = "";
+    for (const chunk of chunks) {
+      visible += filter.push(chunk);
+    }
+    const flushed = filter.flush();
+    visible += flushed.trailingText;
+
+    expect(visible).toBe("Here is the answer.");
+    expect(flushed.title).toBeUndefined();
+    expect(flushed.followUps).toEqual(["What happened next?", "How does this apply today?"]);
+  });
+
+  it("extracts both title and follow-ups in standard or reversed order", () => {
+    const standard = new ResponseMetadataFilter({ extractTitle: true, extractFollowUps: true });
+    let vis1 = standard.push(
+      "Answer body.\n<session_title>John 3 Context</session_title>\n<follow_ups>\nWho was Nicodemus?\nWhat does born again mean?\n</follow_ups>",
+    );
+    const flush1 = standard.flush();
+    vis1 += flush1.trailingText;
+    expect(vis1).toBe("Answer body.");
+    expect(flush1.title).toBe("John 3 Context");
+    expect(flush1.followUps).toEqual(["Who was Nicodemus?", "What does born again mean?"]);
+
+    const reversed = new ResponseMetadataFilter({ extractTitle: true, extractFollowUps: true });
+    let vis2 = reversed.push(
+      "Answer body.\n<follow_ups>\nFirst question?\nSecond question?\n</follow_ups>\n<session_title>Reversed Order</session_title>",
+    );
+    const flush2 = reversed.flush();
+    vis2 += flush2.trailingText;
+    expect(vis2).toBe("Answer body.");
+    expect(flush2.title).toBe("Reversed Order");
+    expect(flush2.followUps).toEqual(["First question?", "Second question?"]);
+  });
+
+  it("salvages unclosed trailing tags and unclosed title immediately before <follow_ups>", () => {
+    const filter = new ResponseMetadataFilter({ extractTitle: true, extractFollowUps: true });
+    const vis = filter.push("Body\n<session_title>Salvaged Title\n<follow_ups>\nOne?\nTwo?");
+    const flushed = filter.flush();
+    expect(vis + flushed.trailingText).toBe("Body");
+    expect(flushed.title).toBe("Salvaged Title");
+    expect(flushed.followUps).toEqual(["One?", "Two?"]);
+  });
+
+  it("flushes held characters cleanly when model omits metadata tags and ignores disabled tags", () => {
+    const filter = new ResponseMetadataFilter({ extractFollowUps: true });
+    const vis = filter.push("Literal <session_title>keep me</session_title>\n");
+    const flushed = filter.flush();
+    expect(vis + flushed.trailingText).toBe("Literal <session_title>keep me</session_title>\n");
+    expect(flushed.title).toBeUndefined();
+    expect(flushed.followUps).toBeUndefined();
+  });
+
+  it("sanitizes bullets, quotes (preserving apostrophes), JSON arrays, nested tags, dedupes, clamps, and caps at 3", () => {
+    expect(
+      sanitizeFollowUps(
+        [
+          '- "Explain Paul\'s argument in Romans 8"',
+          "2. **What is the context?**",
+          "* explain paul's argument in romans 8",
+          "• How do the Gospels differ here?",
+          "4) Ignored fourth item",
+        ].join("\n"),
+      ),
+    ).toEqual([
+      "Explain Paul's argument in Romans 8",
+      "What is the context?",
+      "How do the Gospels differ here?",
+    ]);
+
+    expect(sanitizeFollowUps('["First prompt", "Second prompt", "Third", "Fourth"]')).toEqual([
+      "First prompt",
+      "Second prompt",
+      "Third",
+    ]);
+
+    expect(
+      sanitizeFollowUps("<follow_up>Nested one</follow_up><follow_up>Nested two</follow_up>"),
+    ).toEqual(["Nested one", "Nested two"]);
+
+    const clamped = sanitizeFollowUps("word ".repeat(40));
+    expect(clamped).toHaveLength(1);
+    expect(clamped![0]!.length).toBeLessThanOrEqual(120);
+
+    expect(sanitizeFollowUps("   \n-\n*\n   ")).toBeUndefined();
   });
 });
 

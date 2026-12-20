@@ -81,6 +81,21 @@ export const mockProviderDriver: ProviderDriver<MockDriverConfig> = {
           const mockTitle = isFollowUp ? "Mock Follow-Up · Updated Context" : "Mock Context Title";
           chunks.push("\n<session_", `title>${mockTitle}</session_title>`);
         }
+        if (input.wrappedPrompt.includes("<follow_ups>")) {
+          const isFollowUp = Boolean(input.providerConversationId);
+          const mockFollowUps = isFollowUp
+            ? [
+                "How do I handle reconnect edge cases?",
+                "Can I inspect session logs locally?",
+                "What rate limits apply per user?",
+              ]
+            : [
+                "How do sessions persist across turns?",
+                "How are rate limits enforced?",
+                "Can I resume an interrupted stream?",
+              ];
+          chunks.push("\n<follow_", `ups>\n${mockFollowUps.join("\n")}\n</follow_`, "ups>");
+        }
         let totalChars = 0;
 
         for (const chunk of chunks) {

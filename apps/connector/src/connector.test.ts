@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vite-plus/test";
 import { ProviderRegistry, mockProviderDriver } from "@one-connector/provider-core";
 import { createAdminApp } from "./adminServer.ts";
@@ -402,6 +403,207 @@ describe("apps/connector integration", () => {
       headers: { "Cf-Access-Jwt-Assertion": "valid-jwt" },
     });
     expect(missingGet.status).toBe(404);
+  });
+
+  it("supports opt-in generateFollowUps per turn without leaking tags and clears followUps on failure", async () => {
+    const fx = setupFixture({ maxConcurrentJobs: 2, chunkDelayMs: 5 });
+    cleanups.push(fx.cleanup);
+
+    // 1. Turn 1 requests both generateTitle and generateFollowUps.
+    const turn1Res = await fx.tunnelApp.request("/v1/chat/stream", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Cf-Access-Jwt-Assertion": "valid-jwt",
+      },
+      body: JSON.stringify({
+        provider: "mock",
+        userPrompt: "Explain John 3",
+        generateTitle: true,
+        generateFollowUps: true,
+      }),
+    });
+    expect(turn1Res.status).toBe(200);
+    const turn1Events = (await turn1Res.text())
+      .split("\n")
+      .filter((l) => l.startsWith("data:"))
+      .map(
+        (l) =>
+          JSON.parse(l.slice(5).trim()) as {
+            type: string;
+            sessionId?: string;
+            text?: string;
+            title?: string;
+            followUps?: string[];
+          },
+      );
+    const turn1Text = turn1Events
+      .filter((e) => e.type === "delta")
+      .map((e) => e.text ?? "")
+      .join("");
+    const turn1Done = turn1Events.find((e) => e.type === "done");
+
+    expect(turn1Text).toBe("Hello from OneConnector mock provider.");
+    expect(turn1Text).not.toContain("<session_title>");
+    expect(turn1Text).not.toContain("<follow_ups>");
+    expect(turn1Done?.title).toBe("Mock Context Title");
+    expect(turn1Done?.followUps).toEqual([
+      "How do sessions persist across turns?",
+      "How are rate limits enforced?",
+      "Can I resume an interrupted stream?",
+    ]);
+
+    const sessionId = turn1Done!.sessionId!;
+
+    // 2. Turn 2 omits generateFollowUps: must NOT carry over Turn 1 followUps.
+    const turn2Res = await fx.tunnelApp.request("/v1/chat/stream", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Cf-Access-Jwt-Assertion": "valid-jwt",
+      },
+      body: JSON.stringify({
+        provider: "mock",
+        sessionId,
+        userPrompt: "Thanks!",
+      }),
+    });
+    expect(turn2Res.status).toBe(200);
+    const turn2Events = (await turn2Res.text())
+      .split("\n")
+      .filter((l) => l.startsWith("data:"))
+      .map((l) => JSON.parse(l.slice(5).trim()) as { type: string; followUps?: string[] });
+    const turn2Done = turn2Events.find((e) => e.type === "done");
+    expect(turn2Done?.followUps).toBeUndefined();
+
+    // 3. Turn 3 requests generateFollowUps only (no title) and updates per-turn suggestions.
+    const turn3Res = await fx.tunnelApp.request("/v1/chat/stream", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Cf-Access-Jwt-Assertion": "valid-jwt",
+      },
+      body: JSON.stringify({
+        provider: "mock",
+        sessionId,
+        userPrompt: "Tell me more about rate limits",
+        generateFollowUps: true,
+      }),
+    });
+    expect(turn3Res.status).toBe(200);
+    const turn3Events = (await turn3Res.text())
+      .split("\n")
+      .filter((l) => l.startsWith("data:"))
+      .map(
+        (l) =>
+          JSON.parse(l.slice(5).trim()) as { type: string; text?: string; followUps?: string[] },
+      );
+    const turn3Text = turn3Events
+      .filter((e) => e.type === "delta")
+      .map((e) => e.text ?? "")
+      .join("");
+    expect(turn3Text).toBe("Hello from OneConnector mock provider.");
+    expect(turn3Events.find((e) => e.type === "done")?.followUps).toEqual([
+      "How do I handle reconnect edge cases?",
+      "Can I inspect session logs locally?",
+      "What rate limits apply per user?",
+    ]);
+
+    // 4. Verify per-turn persistence on GET /v1/sessions/:sessionId.
+    const detailRes = await fx.tunnelApp.request(`/v1/sessions/${sessionId}`, {
+      headers: { "Cf-Access-Jwt-Assertion": "valid-jwt" },
+    });
+    expect(detailRes.status).toBe(200);
+    const detail = (await detailRes.json()) as {
+      turns: Array<{ followUps?: string[]; status: string }>;
+    };
+    expect(detail.turns).toHaveLength(3);
+    expect(detail.turns[0]?.followUps).toEqual([
+      "How do sessions persist across turns?",
+      "How are rate limits enforced?",
+      "Can I resume an interrupted stream?",
+    ]);
+    expect(detail.turns[1]?.followUps).toBeUndefined();
+    expect(detail.turns[2]?.followUps).toEqual([
+      "How do I handle reconnect edge cases?",
+      "Can I inspect session logs locally?",
+      "What rate limits apply per user?",
+    ]);
+
+    // 5. Aborted/error turn update never persists followUps.
+    fx.db.insertSessionTurn({
+      id: "turn-aborted",
+      sessionId,
+      requestId: "req-aborted",
+      userPrompt: "Aborted question",
+      assistantResponse: null,
+      status: "running",
+    });
+    fx.db.updateSessionTurn({
+      id: "turn-aborted",
+      assistantResponse: "Partial",
+      followUps: ["Should not be saved"],
+      status: "aborted",
+    });
+    const afterAbort = fx.db.getSessionDetail({ sessionId });
+    expect(afterAbort.turns.find((t) => t.requestId === "req-aborted")?.followUps).toBeUndefined();
+  });
+
+  it("migrates legacy SQLite DB missing session_turns.follow_ups cleanly", () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "oc-legacy-db-"));
+    const dbPath = path.join(tmpDir, "legacy.sqlite");
+    cleanups.push(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+
+    const raw = new DatabaseSync(dbPath);
+    raw.exec(`
+      CREATE TABLE sessions (
+        session_id TEXT PRIMARY KEY,
+        source_id TEXT NOT NULL,
+        actor_key TEXT,
+        provider_instance_id TEXT NOT NULL,
+        provider_conversation_id TEXT,
+        title TEXT,
+        created_at TEXT NOT NULL DEFAULT (datetime('now')),
+        updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+      );
+      CREATE TABLE session_turns (
+        id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL,
+        request_id TEXT NOT NULL,
+        user_prompt TEXT NOT NULL,
+        assistant_response TEXT,
+        status TEXT NOT NULL,
+        created_at TEXT NOT NULL DEFAULT (datetime('now'))
+      );
+      INSERT INTO sessions (session_id, source_id, actor_key, provider_instance_id, title)
+      VALUES ('11111111-2222-4333-8444-555555555555', 'src-a', 'user:src-a:u1', 'mock', 'Old Session');
+      INSERT INTO session_turns (id, session_id, request_id, user_prompt, assistant_response, status)
+      VALUES ('t1', '11111111-2222-4333-8444-555555555555', 'r1', 'Hi', 'Hello', 'success');
+    `);
+    raw.close();
+
+    const migrated = new ConnectorDatabase(dbPath);
+    try {
+      const detail = migrated.getSessionDetail({
+        sessionId: "11111111-2222-4333-8444-555555555555",
+      });
+      expect(detail.turns).toHaveLength(1);
+      expect(detail.turns[0]?.assistantResponse).toBe("Hello");
+      expect(detail.turns[0]?.followUps).toBeUndefined();
+
+      migrated.updateSessionTurn({
+        id: "t1",
+        assistantResponse: "Hello",
+        followUps: ["Next question?"],
+        status: "success",
+      });
+      expect(
+        migrated.getSessionDetail({ sessionId: "11111111-2222-4333-8444-555555555555" }).turns[0]
+          ?.followUps,
+      ).toEqual(["Next question?"]);
+    } finally {
+      migrated.close();
+    }
   });
 
   it("returns 429 BUSY when concurrency semaphore is full", async () => {

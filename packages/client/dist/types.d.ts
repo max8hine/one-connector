@@ -16,6 +16,7 @@ export type StreamEvent = {
     readonly type: "done";
     readonly sessionId: string;
     readonly title?: string;
+    readonly followUps?: string[];
     readonly usage?: Usage;
 } | {
     readonly type: "error";
@@ -26,6 +27,7 @@ export interface SessionTurn {
     readonly requestId: string;
     readonly userPrompt: string;
     readonly assistantResponse: string | null;
+    readonly followUps?: string[];
     readonly status: "running" | "success" | "error" | "busy" | "aborted" | "blocked";
     readonly createdAt: string;
 }
@@ -93,6 +95,7 @@ export interface StreamChatOptions extends ActorContext {
     readonly provider?: string;
     readonly sessionId?: string;
     readonly generateTitle?: boolean;
+    readonly generateFollowUps?: boolean;
     readonly signal?: AbortSignal;
     readonly recoverOnDisconnect?: boolean;
     readonly onMeta?: (meta: Extract<StreamEvent, {
@@ -108,6 +111,7 @@ export interface StreamChatResult {
     readonly sessionId: string;
     readonly text: string;
     readonly title?: string;
+    readonly followUps?: string[];
     readonly usage?: Usage;
     readonly recovered: boolean;
 }

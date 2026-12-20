@@ -41,34 +41,43 @@ describe("OneConnectorClient", () => {
   it("streams meta/delta/done and persists sessionId immediately", async () => {
     const seenMeta: string[] = [];
     const seenDeltas: string[] = [];
+    let sentBody: Record<string, unknown> | undefined;
 
     const client = new OneConnectorClient({
       baseUrl: "http://127.0.0.1:4310",
       bearerToken: "secret",
-      fetchImpl: async () =>
-        new Response(
+      fetchImpl: async (_url, init) => {
+        sentBody =
+          typeof init?.body === "string"
+            ? (JSON.parse(init.body) as Record<string, unknown>)
+            : undefined;
+        return new Response(
           chunkedStream([
             'data: {"type":"meta","requestId":"r1","sessionId":"s1","provider":"mock"}\n\n',
             'data: {"type":"delta","text":"Hi "}\n\n',
             'data: {"type":"delta","text":"there"}\n\n',
-            'data: {"type":"done","sessionId":"s1","title":"Greeting","usage":{"inputTokens":5,"outputTokens":2}}\n\n',
+            'data: {"type":"done","sessionId":"s1","title":"Greeting","followUps":["Tell me more","How does this work?"],"usage":{"inputTokens":5,"outputTokens":2}}\n\n',
           ]),
           { status: 200, headers: { "Content-Type": "text/event-stream" } },
-        ),
+        );
+      },
     });
 
     const result = await client.streamChat({
       userPrompt: "Hello",
+      generateFollowUps: true,
       onMeta: (m) => seenMeta.push(m.sessionId),
       onDelta: (t) => seenDeltas.push(t),
     });
 
+    expect(sentBody?.generateFollowUps).toBe(true);
     expect(seenMeta).toEqual(["s1"]);
     expect(seenDeltas).toEqual(["Hi ", "there"]);
     expect(result).toEqual({
       sessionId: "s1",
       text: "Hi there",
       title: "Greeting",
+      followUps: ["Tell me more", "How does this work?"],
       usage: { inputTokens: 5, outputTokens: 2 },
       recovered: false,
     });
@@ -110,6 +119,7 @@ describe("OneConnectorClient", () => {
                 requestId: "r2",
                 userPrompt: "Hi",
                 assistantResponse: pollCount === 1 ? "Part 1 & 2" : "Part 1 & 2 done",
+                ...(pollCount === 2 ? { followUps: ["Follow up A?", "Follow up B?"] } : {}),
                 status: pollCount === 1 ? "running" : "success",
                 createdAt: "2026-12-20 00:00:00",
               },
@@ -127,6 +137,7 @@ describe("OneConnectorClient", () => {
 
     expect(result.recovered).toBe(true);
     expect(result.text).toBe("Part 1 & 2 done");
+    expect(result.followUps).toEqual(["Follow up A?", "Follow up B?"]);
     expect(deltas.join("")).toBe("Part 1 & 2 done");
     expect(pollCount).toBe(2);
   });

@@ -211,12 +211,12 @@ Send these headers on every call (`POST`, `GET`, and `DELETE`):
 ### 4. Endpoints & Streaming Contract
 
 1. **Stream a turn — `POST /v1/chat/stream`**
-   - Body: `{ "provider": "antigravity", "userPrompt": "...", "sessionId"?: "<uuid>", "generateTitle"?: true }` (`userPrompt` ≤ 4,000 chars, total body ≤ 16 KB; use `"mock"` in local offline dev when `ENABLE_MOCK_PROVIDER=true`).
+   - Body: `{ "provider": "antigravity", "userPrompt": "...", "sessionId"?: "<uuid>", "generateTitle"?: true, "generateFollowUps"?: true }` (`userPrompt` ≤ 4,000 chars, total body ≤ 16 KB; use `"mock"` in local offline dev when `ENABLE_MOCK_PROVIDER=true`).
    - Omit `sessionId` on the first turn; pass the returned UUID on follow-up turns.
    - Response is `text/event-stream`. Parse `data: <json>` lines and ignore keepalive comment lines starting with `:`:
      - `meta`: `{ type: "meta", requestId, sessionId, provider, title? }` — **persist `sessionId` immediately** (before `done`) so interrupted first turns can recover.
      - `delta`: `{ type: "delta", text }` — append `text` to the active assistant message.
-     - `done`: `{ type: "done", sessionId, title?, usage? }` — finalize the turn and persist `title` if present.
+     - `done`: `{ type: "done", sessionId, title?, followUps?, usage? }` — finalize the turn and persist `title` / per-turn `followUps` if present.
      - `error`: `{ type: "error", code, message }` — handle per the Error Matrix below.
 2. **List actor sessions — `GET /v1/sessions?limit=20&offset=0`**
    - Returns `{ sessions: [{ sessionId, provider, title, inProgress, requestCount, totalInputTokens, totalOutputTokens, lastPromptPreview, createdAt, updatedAt }], limit, offset }`, strictly scoped to the authenticated `(source_id, actor_key)`.
@@ -292,12 +292,14 @@ Creates a new session (when `sessionId` is omitted) or continues an existing ses
   "provider": "antigravity",
   "userPrompt": "What services do you offer?",
   "sessionId": "optional-existing-session-uuid",
-  "generateTitle": true
+  "generateTitle": true,
+  "generateFollowUps": true
 }
 ```
 
 - `sessionId` _(optional)_ — omit to start a new session; pass an existing UUID to continue that thread.
 - `generateTitle` _(optional, default `false`)_ — opt-in LLM title generation. Returns an updated `title` (≤ 60 chars, keyword-style for dense multi-topic context) in the `done` SSE event and persists it on the session without leaking tags into streamed `delta` text.
+- `generateFollowUps` _(optional, default `false`)_ — opt-in LLM follow-up prompt generation. Returns up to 3 concise follow-up prompts (`followUps?: string[]`, each ≤ 120 chars) in the `done` SSE event and persists them per turn on `turns[].followUps` in `GET /v1/sessions/:sessionId` without leaking tags into streamed `delta` text. Omitted when disabled, unavailable, or when a turn ends in `error`/`aborted`/`blocked`.
 
 Optional headers:
 
@@ -311,7 +313,7 @@ Optional headers:
 ```json
 { "type": "meta", "requestId": "...", "sessionId": "uuid", "provider": "antigravity", "title": "Previous Title" }
 { "type": "delta", "text": "We offer..." }
-{ "type": "done", "sessionId": "uuid", "title": "Updated Context Title", "usage": { "inputTokens": 120, "outputTokens": 45 } }
+{ "type": "done", "sessionId": "uuid", "title": "Updated Context Title", "followUps": ["What are your hours?", "How do I get started?"], "usage": { "inputTokens": 120, "outputTokens": 45 } }
 { "type": "error", "code": "BUSY" | "TIMEOUT" | "PROVIDER_ERROR" | "SESSION_EXPIRED" | "SESSION_NOT_FOUND" | "SESSION_BUSY" | "CANCELLED" | "RATE_LIMITED" | "CUTOFF" | "UNSAFE_PROMPT", "message": "..." }
 ```
 

@@ -1,22 +1,23 @@
 import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import type {
-  RequestLogRow,
-  RequestStatus,
-  SecurityEventKind,
-  SecurityEventRow,
-  SecurityState,
-  SessionDetailResponse,
-  SessionListItem,
-  SessionSummary,
-  SessionTurn,
-  SessionTurnStatus,
-  SourceSummary,
-  SourceType,
-  SummaryMetricsResponse,
-  TimeSeriesBucket,
-  TimeSeriesResponse,
+import {
+  FollowUpsSchema,
+  type RequestLogRow,
+  type RequestStatus,
+  type SecurityEventKind,
+  type SecurityEventRow,
+  type SecurityState,
+  type SessionDetailResponse,
+  type SessionListItem,
+  type SessionSummary,
+  type SessionTurn,
+  type SessionTurnStatus,
+  type SourceSummary,
+  type SourceType,
+  type SummaryMetricsResponse,
+  type TimeSeriesBucket,
+  type TimeSeriesResponse,
 } from "@one-connector/contracts";
 
 export interface SessionRecord {
@@ -46,6 +47,7 @@ export interface InsertSessionTurnInput {
 export interface UpdateSessionTurnInput {
   readonly id: string;
   readonly assistantResponse: string | null;
+  readonly followUps?: readonly string[] | null;
   readonly status: RequestStatus;
 }
 
@@ -115,6 +117,16 @@ export class SessionNotFoundError extends Error {
   }
 }
 
+function parseStoredFollowUps(raw: string | null): string[] | undefined {
+  if (!raw) return undefined;
+  try {
+    const parsed = FollowUpsSchema.safeParse(JSON.parse(raw));
+    return parsed.success ? parsed.data : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 function percentile(sorted: number[], p: number): number | null {
   if (sorted.length === 0) return null;
   const idx = Math.min(sorted.length - 1, Math.max(0, Math.ceil(sorted.length * p) - 1));
@@ -174,6 +186,7 @@ export class ConnectorDatabase {
         request_id TEXT NOT NULL,
         user_prompt TEXT NOT NULL,
         assistant_response TEXT,
+        follow_ups TEXT,
         status TEXT NOT NULL,
         created_at TEXT NOT NULL DEFAULT (datetime('now'))
       );
@@ -246,6 +259,13 @@ export class ConnectorDatabase {
     }
     if (sessionColumns.some((col) => col.name === "profile_id")) {
       this.#db.exec("ALTER TABLE sessions DROP COLUMN profile_id;");
+    }
+
+    const turnColumns = this.#db.prepare("PRAGMA table_info(session_turns)").all() as Array<{
+      name: string;
+    }>;
+    if (!turnColumns.some((col) => col.name === "follow_ups")) {
+      this.#db.exec("ALTER TABLE session_turns ADD COLUMN follow_ups TEXT;");
     }
 
     this.#db.exec(
@@ -379,13 +399,17 @@ export class ConnectorDatabase {
   }
 
   updateSessionTurn(input: UpdateSessionTurnInput): void {
+    const followUpsJson =
+      input.status === "success" && input.followUps && input.followUps.length > 0
+        ? JSON.stringify(input.followUps)
+        : null;
     this.#db
       .prepare(
         `UPDATE session_turns
-         SET assistant_response = ?, status = ?
+         SET assistant_response = ?, follow_ups = ?, status = ?
          WHERE id = ?`,
       )
-      .run(input.assistantResponse, input.status, input.id);
+      .run(input.assistantResponse, followUpsJson, input.status, input.id);
   }
 
   evictExcessUserSessions(input: {
@@ -545,7 +569,7 @@ export class ConnectorDatabase {
 
     const turnRows = this.#db
       .prepare(
-        `SELECT request_id, user_prompt, assistant_response, status, created_at
+        `SELECT request_id, user_prompt, assistant_response, follow_ups, status, created_at
          FROM session_turns
          WHERE session_id = ?
          ORDER BY rowid ASC`,
@@ -554,17 +578,22 @@ export class ConnectorDatabase {
       request_id: string;
       user_prompt: string;
       assistant_response: string | null;
+      follow_ups: string | null;
       status: SessionTurnStatus;
       created_at: string;
     }>;
 
-    const turns: SessionTurn[] = turnRows.map((t) => ({
-      requestId: t.request_id,
-      userPrompt: t.user_prompt,
-      assistantResponse: t.assistant_response,
-      status: t.status,
-      createdAt: t.created_at,
-    }));
+    const turns: SessionTurn[] = turnRows.map((t) => {
+      const followUps = parseStoredFollowUps(t.follow_ups);
+      return {
+        requestId: t.request_id,
+        userPrompt: t.user_prompt,
+        assistantResponse: t.assistant_response,
+        ...(followUps ? { followUps } : {}),
+        status: t.status,
+        createdAt: t.created_at,
+      };
+    });
 
     return {
       sessionId: row.session_id,

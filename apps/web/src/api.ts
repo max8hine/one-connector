@@ -168,6 +168,7 @@ export async function streamPlaygroundTurn(
     userPrompt: string;
     sessionId?: string;
     generateTitle?: boolean;
+    generateFollowUps?: boolean;
   },
   callbacks: {
     signal?: AbortSignal;

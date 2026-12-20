@@ -2,6 +2,7 @@ export * from "./types.ts";
 export * from "./env.ts";
 export * from "./image.ts";
 export * from "./prompt.ts";
+export * from "./metadataFilter.ts";
 export * from "./titleFilter.ts";
 export * from "./profile.ts";
 export * from "./processGroup.ts";
