@@ -321,11 +321,40 @@ Optional headers:
 
 Drop-in OpenAI Chat Completions compatibility routed through the exact same `SecurityGuard`, fail-closed auth, model pinning, concurrency semaphore, detached execution, and SQLite logging:
 
-- `GET /v1/models` lists registered provider IDs (`antigravity`, `claude-code`, `mock`) and the caller's effective pinned model.
+- `GET /v1/models` lists registered chat provider IDs (`antigravity`, `claude-code`, `mock`), the caller's effective pinned model, and `gemini-3.8-flash-lite-tts` when the TTS provider is enabled.
 - `POST /v1/chat/completions` supports both streaming (`stream: true`, `chat.completion.chunk` SSE ending in `data: [DONE]`, optional `stream_options.include_usage`) and non-streaming JSON responses.
-- Model pinning is fail-closed: only registered provider IDs, the caller's pinned model (`SOURCE_MODEL_MAP` / `AGY_DEFAULT_MODEL` / `SOURCE_CLAUDE_MODEL_MAP` / `CLAUDE_DEFAULT_MODEL`), or `default`/`auto` are accepted; unpinned models return `404 model_not_found`.
+- Model pinning is fail-closed: only registered chat provider IDs, the caller's pinned model (`SOURCE_MODEL_MAP` / `AGY_DEFAULT_MODEL` / `SOURCE_CLAUDE_MODEL_MAP` / `CLAUDE_DEFAULT_MODEL`), or `default`/`auto` are accepted; unpinned models (including `gemini-3.8-flash-lite-tts`) return `404 model_not_found`.
 - Custom `system`/`developer` messages, `tools`/`functions`, and `n > 1` are rejected while global profile locking is active.
 - Pass `X-Session-Id: <uuid>` for stateful multi-turn sessions (returned on every completion response).
+
+### `POST /v1/audio/speech` (Gemini 3.8 Flash-Lite TTS)
+
+Single-speaker, stateless OpenAI-compatible speech synthesis powered directly by Google's **Gemini 3.8 Flash-Lite TTS** via the `@google/genai` Interactions API (`store: false`). It runs behind the same Cloudflare Access / API key auth, `SecurityGuard` rate limits, prompt inspection, emergency cutoff, and SQLite `request_logs` observability as chat traffic, while using its own dedicated concurrency pool (`TTS_MAX_CONCURRENT_JOBS`, default `4`).
+
+- **Hardcoded server parameters** (client-supplied `model`, `response_format`, `stream_format`, `stream`, and `speed` are silently ignored so OpenAI SDK payloads work seamlessly):
+  - `model`: `"gemini-3.8-flash-lite-tts"`
+  - `response_format`: `"mulaw"` (`audio/mulaw` upstream → `Content-Type: audio/basic` downstream)
+  - `stream_format`: `"audio"` (chunked raw μ-law binary stream with `Cache-Control: no-store`)
+- **Request JSON body**:
+  - `input` (string, required): Text to synthesize (max `TTS_MAX_INPUT_CHARS`, default `4096`, hard max `8192`). Inline vocal tags such as `<laugh>`, `<sigh>`, `<cough>`, `<breath>`, `<short pause>`, and `|mhm|` are passed through verbatim.
+  - `voice` (string, optional, default `TTS_DEFAULT_VOICE` = `"Kore"`): Case-insensitive match against the 30 prebuilt Gemini TTS voices below or any alias defined in `TTS_VOICE_ALIAS_MAP`. Unknown voices return `400 invalid_voice`.
+  - `emotion` (string, optional, max `100` chars): Short emotion tag mapped into Gemini `speech_metadata.style`.
+  - `instructions` (string, optional, max `500` chars): Delivery/style guidance combined with `emotion` into `speech_metadata.style`.
+- **Auto-enablement & `/health`**:
+  - Setting `GEMINI_API_KEY` automatically registers the `tts` provider (`status: "ready"`) unless `ENABLE_TTS_PROVIDER=false`.
+  - Setting `ENABLE_TTS_PROVIDER=true` without `GEMINI_API_KEY` registers `tts` with `status: "unavailable"` (`/health` reports `"degraded"`).
+  - When neither is set, `tts` is not registered (`/health` remains `"ok"`), and `POST /v1/audio/speech` returns `503 tts_unavailable`.
+- **Pre-header error handling**: The connector awaits the first event from Gemini before sending `200 OK`, so immediate upstream failures (`429`, `502`, `503`, `504`) return proper OpenAI-formatted JSON errors instead of a truncated audio stream.
+
+**Available Gemini TTS Voices (30):**
+
+|             |                 |                |             |              |               |
+| ----------- | --------------- | -------------- | ----------- | ------------ | ------------- |
+| `Zephyr`    | `Puck`          | `Charon`       | `Kore`      | `Fenrir`     | `Leda`        |
+| `Orus`      | `Aoede`         | `Callirrhoe`   | `Autonoe`   | `Enceladus`  | `Iapetus`     |
+| `Umbriel`   | `Algieba`       | `Despina`      | `Erinome`   | `Algenib`    | `Rasalgethi`  |
+| `Laomedeia` | `Achernar`      | `Alnilam`      | `Schedar`   | `Gacrux`     | `Pulcherrima` |
+| `Achird`    | `Zubenelgenubi` | `Vindemiatrix` | `Sadachbia` | `Sadaltager` | `Sulafat`     |
 
 ### `GET /v1/sessions`
 

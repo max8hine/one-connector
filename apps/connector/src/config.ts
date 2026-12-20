@@ -1,8 +1,13 @@
 import path from "node:path";
 import {
+  GeminiTtsVoiceSchema,
   HARD_MAX_USER_PROMPT_CHARS,
   MAX_USER_PROMPT_CHARS,
+  TTS_DEFAULT_VOICE,
+  TTS_HARD_MAX_INPUT_CHARS,
+  TTS_MAX_INPUT_CHARS,
   type AlertChannelFormat,
+  type GeminiTtsVoice,
 } from "@one-connector/contracts";
 import { type AgyEffort, AgyEffortSchema } from "@one-connector/provider-antigravity";
 
@@ -37,6 +42,8 @@ export interface SecurityConfig {
 }
 
 export const DEFAULT_IMAGE_GEN_TIMEOUT_MS = 85_000;
+export const DEFAULT_TTS_MAX_CONCURRENT_JOBS = 4;
+export const DEFAULT_TTS_TIMEOUT_MS = 30_000;
 
 export interface ConnectorConfig {
   readonly tunnelPort: number;
@@ -73,6 +80,13 @@ export interface ConnectorConfig {
   readonly claudeDefaultModel?: string;
   readonly claudeAllowedModels?: readonly string[];
   readonly claudeHome?: string;
+  readonly enableTtsProvider?: boolean;
+  readonly geminiApiKey?: string;
+  readonly ttsDefaultVoice?: GeminiTtsVoice;
+  readonly ttsVoiceAliasMap?: Readonly<Record<string, GeminiTtsVoice>>;
+  readonly ttsMaxConcurrentJobs?: number;
+  readonly ttsTimeoutMs?: number;
+  readonly ttsMaxInputChars?: number;
   readonly enableMockProvider: boolean;
   readonly security?: SecurityConfig;
   readonly alerts?: AlertConfig;
@@ -270,6 +284,40 @@ function parseAgyEffort(raw: string | undefined): AgyEffort | undefined {
   return parsed.data;
 }
 
+function parseTtsDefaultVoice(raw: string | undefined): GeminiTtsVoice {
+  const trimmed = raw?.trim();
+  if (!trimmed) return TTS_DEFAULT_VOICE;
+  const parsed = GeminiTtsVoiceSchema.safeParse(trimmed);
+  if (!parsed.success) {
+    throw new Error(
+      `Invalid TTS_DEFAULT_VOICE (${trimmed}): must be one of the 30 prebuilt Gemini TTS voices`,
+    );
+  }
+  return parsed.data;
+}
+
+function parseTtsVoiceAliasMap(raw: string | undefined): Record<string, GeminiTtsVoice> {
+  if (!raw || raw.trim().length === 0) return {};
+  const parsed: unknown = JSON.parse(raw);
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    throw new Error(
+      "TTS_VOICE_ALIAS_MAP must be a JSON object mapping alias names to valid Gemini TTS voices",
+    );
+  }
+  const result: Record<string, GeminiTtsVoice> = {};
+  for (const [alias, target] of Object.entries(parsed)) {
+    const cleanAlias = alias.trim();
+    const parsedTarget = GeminiTtsVoiceSchema.safeParse(target);
+    if (!cleanAlias || !parsedTarget.success) {
+      throw new Error(
+        `Invalid TTS_VOICE_ALIAS_MAP[${alias}]: target must be one of the 30 prebuilt Gemini TTS voices`,
+      );
+    }
+    result[cleanAlias] = parsedTarget.data;
+  }
+  return result;
+}
+
 export function loadConfig(
   env: Readonly<Record<string, string | undefined>> = process.env,
   repoRoot = path.resolve(import.meta.dirname, "../../.."),
@@ -301,6 +349,24 @@ export function loadConfig(
   const claudeAllowedModels = parseAllowedModels(env.CLAUDE_ALLOWED_MODELS);
   const rawClaudeHome = env.CLAUDE_HOME?.trim();
   const claudeHome = rawClaudeHome ? path.resolve(repoRoot, rawClaudeHome) : undefined;
+  const geminiApiKey = env.GEMINI_API_KEY?.trim() || undefined;
+  const rawEnableTts = env.ENABLE_TTS_PROVIDER?.trim().toLowerCase();
+  const enableTtsProvider =
+    rawEnableTts === "false" ? false : rawEnableTts === "true" || Boolean(geminiApiKey);
+  const ttsDefaultVoice = parseTtsDefaultVoice(env.TTS_DEFAULT_VOICE);
+  const ttsVoiceAliasMap = parseTtsVoiceAliasMap(env.TTS_VOICE_ALIAS_MAP);
+  const ttsMaxConcurrentJobs = parseIntEnv(
+    env.TTS_MAX_CONCURRENT_JOBS,
+    DEFAULT_TTS_MAX_CONCURRENT_JOBS,
+  );
+  const ttsTimeoutMs = parseIntEnv(env.TTS_TIMEOUT_MS, DEFAULT_TTS_TIMEOUT_MS);
+  const ttsMaxInputChars = parseBoundedIntEnv(
+    env.TTS_MAX_INPUT_CHARS,
+    TTS_MAX_INPUT_CHARS,
+    "TTS_MAX_INPUT_CHARS",
+    1,
+    TTS_HARD_MAX_INPUT_CHARS,
+  );
 
   if (claudeAllowedModels && enableClaudeProvider) {
     if (!claudeDefaultModel || !claudeAllowedModels.includes(claudeDefaultModel)) {
@@ -394,6 +460,13 @@ export function loadConfig(
     claudeDefaultModel,
     claudeAllowedModels,
     claudeHome,
+    enableTtsProvider,
+    geminiApiKey,
+    ttsDefaultVoice,
+    ttsVoiceAliasMap,
+    ttsMaxConcurrentJobs,
+    ttsTimeoutMs,
+    ttsMaxInputChars,
     enableMockProvider: env.ENABLE_MOCK_PROVIDER === "true",
     alerts: parseAlertConfig(env),
     security: {

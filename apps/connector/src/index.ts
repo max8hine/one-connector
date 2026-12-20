@@ -4,6 +4,7 @@ import { serve } from "@hono/node-server";
 import { antigravityProviderDriver } from "@one-connector/provider-antigravity";
 import { claudeCodeProviderDriver } from "@one-connector/provider-claude-code";
 import { ProviderRegistry, mockProviderDriver } from "@one-connector/provider-core";
+import { geminiTtsProviderDriver } from "@one-connector/provider-tts";
 import { createAdminApp } from "./adminServer.ts";
 import { AlertService } from "./alerting.ts";
 import { AuthService } from "./auth.ts";
@@ -12,6 +13,7 @@ import { ConnectorDatabase } from "./db.ts";
 import { JobManager } from "./jobManager.ts";
 import { SecurityGuard } from "./security/securityGuard.ts";
 import { deleteProviderConversations } from "./sessionHelpers.ts";
+import { TtsConcurrencyPool } from "./ttsExecution.ts";
 import { createTunnelApp } from "./tunnelServer.ts";
 
 const PRUNE_INTERVAL_MS = 3_600_000;
@@ -68,6 +70,20 @@ async function main() {
     });
   }
 
+  if (config.enableTtsProvider) {
+    registry.registerDriver(geminiTtsProviderDriver);
+    registry.registerInstance({
+      instanceId: "tts",
+      driverKind: "tts",
+      timeoutMs: config.ttsTimeoutMs ?? 30_000,
+      config: {
+        apiKey: config.geminiApiKey,
+        defaultVoice: config.ttsDefaultVoice,
+        voiceAliases: config.ttsVoiceAliasMap,
+      },
+    });
+  }
+
   if (config.enableMockProvider) {
     registry.registerDriver(mockProviderDriver);
     registry.registerInstance({
@@ -87,6 +103,7 @@ async function main() {
   const jobManager = new JobManager({
     maxConcurrentJobs: config.maxConcurrentJobs,
   });
+  const ttsConcurrencyPool = new TtsConcurrencyPool(config.ttsMaxConcurrentJobs);
 
   const alertService = new AlertService({
     config: config.alerts,
@@ -135,6 +152,7 @@ async function main() {
     jobManager,
     auth,
     securityGuard,
+    ttsConcurrencyPool,
     startedAtMs,
   });
 
@@ -188,6 +206,7 @@ async function main() {
     console.log(`[one-connector] Received ${signal}, shutting down...`);
     clearInterval(pruneTimer);
     detachAlerts();
+    ttsConcurrencyPool.shutdown();
     jobManager.shutdown();
     tunnelServer.close();
     adminServer.close();

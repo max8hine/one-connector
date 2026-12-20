@@ -13,6 +13,7 @@ import {
   type OpenAIModelListResponse,
   type OpenAIUsage,
   SessionIdSchema,
+  TTS_MODEL,
   type Usage,
 } from "@one-connector/contracts";
 import { ProfileNotFoundError } from "@one-connector/provider-core";
@@ -39,7 +40,9 @@ export interface OpenAICompatDeps extends StreamDeps {
 }
 
 export function isOpenAICompatPath(reqPath: string): boolean {
-  return reqPath === "/v1/chat/completions" || reqPath === "/v1/models";
+  return (
+    reqPath === "/v1/chat/completions" || reqPath === "/v1/models" || reqPath === "/v1/audio/speech"
+  );
 }
 
 export function buildOpenAIErrorBody(input: {
@@ -102,7 +105,7 @@ export function resolveOpenAIModel(
   );
 
   const direct = deps.registry.getInstance(requestedModel);
-  if (direct) {
+  if (direct && direct.capabilities.streaming) {
     const pinned = resolveSourceEffectiveModel(
       deps.config,
       sourceId,
@@ -167,6 +170,9 @@ export function listOpenAIModels(
   const data: OpenAIModel[] = [];
 
   for (const instance of deps.registry.listInstances()) {
+    if (!instance.capabilities.streaming) {
+      continue;
+    }
     if (!seen.has(instance.instanceId)) {
       seen.add(instance.instanceId);
       data.push({
@@ -176,6 +182,16 @@ export function listOpenAIModels(
         owned_by: "one-connector",
       });
     }
+  }
+
+  if (deps.registry.getInstance("tts") && !seen.has(TTS_MODEL)) {
+    seen.add(TTS_MODEL);
+    data.push({
+      id: TTS_MODEL,
+      object: "model",
+      created,
+      owned_by: "google-gemini",
+    });
   }
 
   const effectiveAgyModel = resolveEffectiveAntigravityModel(deps.config, sourceId, sourceFeature);

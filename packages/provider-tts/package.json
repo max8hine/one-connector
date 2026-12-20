@@ -1,0 +1,23 @@
+{
+  "name": "@one-connector/provider-tts",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./src/index.ts"
+    }
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "tsc --noEmit",
+    "test": "vp test run"
+  },
+  "dependencies": {
+    "@google/genai": "^3.12.0",
+    "@one-connector/contracts": "workspace:*",
+    "@one-connector/provider-core": "workspace:*",
+    "zod": "^3.24.2"
+  }
+}

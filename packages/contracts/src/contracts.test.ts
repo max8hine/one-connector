@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vite-plus/test";
 import {
   ChatStreamRequestSchema,
+  GEMINI_TTS_VOICES,
+  GeminiTtsVoiceSchema,
   ImageGenerateErrorResponseSchema,
   ImageGenerateRequestSchema,
   MAX_FOLLOW_UP_CHARS,
@@ -9,9 +11,12 @@ import {
   OpenAIChatCompletionRequestSchema,
   OpenAIChatCompletionResponseSchema,
   OpenAIModelListResponseSchema,
+  OpenAISpeechRequestSchema,
   SessionDetailResponseSchema,
   StreamEventSchema,
+  TTS_MAX_INPUT_CHARS,
   createChatStreamRequestSchema,
+  createOpenAISpeechRequestSchema,
 } from "./index.ts";
 
 describe("ChatStreamRequestSchema", () => {
@@ -321,5 +326,49 @@ describe("ImageGenerateRequestSchema", () => {
         message: "Body too large",
       }).success,
     ).toBe(true);
+  });
+});
+
+describe("OpenAISpeechRequestSchema", () => {
+  it("contains all 30 prebuilt Gemini TTS voices", () => {
+    expect(GEMINI_TTS_VOICES).toHaveLength(30);
+    for (const voice of GEMINI_TTS_VOICES) {
+      expect(GeminiTtsVoiceSchema.safeParse(voice).success).toBe(true);
+    }
+    expect(GeminiTtsVoiceSchema.safeParse("alloy").success).toBe(false);
+  });
+
+  it("validates speech payloads and silently strips hardcoded override fields", () => {
+    const parsed = OpenAISpeechRequestSchema.safeParse({
+      model: "tts-1",
+      response_format: "mp3",
+      stream_format: "sse",
+      stream: false,
+      speed: 1.5,
+      input: "Hello! <laugh>",
+      voice: "Kore",
+      emotion: "cheerful",
+      instructions: "Bright and warm tone",
+    });
+    expect(parsed.success).toBe(true);
+    if (parsed.success) {
+      expect(parsed.data).toEqual({
+        input: "Hello! <laugh>",
+        voice: "Kore",
+        emotion: "cheerful",
+        instructions: "Bright and warm tone",
+      });
+    }
+  });
+
+  it("enforces empty and maxInputChars bounds", () => {
+    expect(OpenAISpeechRequestSchema.safeParse({ input: "   " }).success).toBe(false);
+    expect(
+      OpenAISpeechRequestSchema.safeParse({ input: "a".repeat(TTS_MAX_INPUT_CHARS + 1) }).success,
+    ).toBe(false);
+
+    const custom = createOpenAISpeechRequestSchema(20);
+    expect(custom.safeParse({ input: "a".repeat(20) }).success).toBe(true);
+    expect(custom.safeParse({ input: "a".repeat(21) }).success).toBe(false);
   });
 });

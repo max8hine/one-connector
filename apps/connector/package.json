@@ -16,6 +16,7 @@
     "@one-connector/provider-antigravity": "workspace:*",
     "@one-connector/provider-claude-code": "workspace:*",
     "@one-connector/provider-core": "workspace:*",
+    "@one-connector/provider-tts": "workspace:*",
     "hono": "^4.7.6",
     "jose": "^6.0.11"
   }

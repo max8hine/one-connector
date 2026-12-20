@@ -1,4 +1,5 @@
 import type {
+  GeminiTtsVoice,
   ImageAspectRatio,
   ImageContentType,
   ImageGenerateErrorCode,
@@ -7,6 +8,7 @@ import type {
   ProviderInstanceId,
   ProviderStatusSnapshot,
   StreamErrorCode,
+  TtsErrorCode,
   Usage,
 } from "@one-connector/contracts";
 import type { ZodType, ZodTypeDef } from "zod";
@@ -70,6 +72,19 @@ export type ProviderTurnEvent =
       readonly stderrTail?: string;
     };
 
+export interface ProviderTtsInput {
+  readonly text: string;
+  readonly voice: GeminiTtsVoice;
+  readonly style?: string;
+  readonly timeoutMs: number;
+  readonly signal: AbortSignal;
+}
+
+export type ProviderTtsEvent =
+  | { readonly type: "audio"; readonly chunk: Uint8Array }
+  | { readonly type: "done"; readonly usage?: Usage }
+  | { readonly type: "error"; readonly code: TtsErrorCode; readonly message: string };
+
 export interface ProviderInstance {
   readonly instanceId: ProviderInstanceId;
   readonly driverKind: ProviderDriverKind;
@@ -78,6 +93,7 @@ export interface ProviderInstance {
   activeProbe(profileDir: string): Promise<ProviderStatusSnapshot>;
   streamTurn(input: ProviderTurnInput): AsyncIterable<ProviderTurnEvent>;
   generateImage?(input: ProviderImageInput): Promise<ProviderImageResult>;
+  streamSpeech?(input: ProviderTtsInput): AsyncIterable<ProviderTtsEvent>;
   deleteConversations?(conversationIds: readonly string[]): Promise<void>;
 }
 

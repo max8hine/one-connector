@@ -24,12 +24,15 @@ import {
 import { attachLiveTurnState, deleteProviderConversations } from "./sessionHelpers.ts";
 import { resolveMaxRequestBodyBytes, resolveSourceRateLimits } from "./sourcePolicy.ts";
 import { handleChatStreamRequest, type StreamDeps } from "./streamExecution.ts";
+import { handleOpenAISpeechRequest, TtsConcurrencyPool } from "./ttsExecution.ts";
 
 const MAX_IMAGE_REQUEST_BODY_BYTES = 16 * 1024;
+const MAX_TTS_REQUEST_BODY_BYTES = 16 * 1024;
 
 export interface TunnelServerDeps extends StreamDeps {
   readonly auth: AuthService;
   readonly securityGuard: SecurityGuard;
+  readonly ttsConcurrencyPool?: TtsConcurrencyPool;
   readonly startedAtMs: number;
 }
 
@@ -37,6 +40,14 @@ export function createTunnelApp(deps: TunnelServerDeps): Hono<{
   Variables: TunnelVariables;
 }> {
   const app = new Hono<{ Variables: TunnelVariables }>();
+  const ttsConcurrencyPool =
+    deps.ttsConcurrencyPool ?? new TtsConcurrencyPool(deps.config.ttsMaxConcurrentJobs);
+
+  deps.jobManager.subscribe((event) => {
+    if (event.type === "security.updated" && event.state.status === "cutoff") {
+      ttsConcurrencyPool.cancelTunnelJobs();
+    }
+  });
 
   // Strictly passive health endpoint: never spawns a provider turn or login flow.
   app.get("/health", (c) => {
@@ -111,6 +122,22 @@ export function createTunnelApp(deps: TunnelServerDeps): Hono<{
     }),
   );
 
+  app.use(
+    "/v1/audio/speech",
+    bodyLimit({
+      maxSize: MAX_TTS_REQUEST_BODY_BYTES,
+      onError: (c) =>
+        c.json(
+          buildOpenAIErrorBody({
+            message: "Request body exceeds 16 KB limit",
+            type: "invalid_request_error",
+            code: "request_too_large",
+          }),
+          413,
+        ),
+    }),
+  );
+
   app.use("/v1/*", createAuthMiddleware({ auth: deps.auth, securityGuard: deps.securityGuard }));
 
   app.use(
@@ -138,6 +165,10 @@ export function createTunnelApp(deps: TunnelServerDeps): Hono<{
   app.get("/v1/models", (c) => handleOpenAIModels(c, deps));
 
   app.post("/v1/chat/completions", (c) => handleOpenAIChatCompletions(c, deps));
+
+  app.post("/v1/audio/speech", (c) =>
+    handleOpenAISpeechRequest(c, { ...deps, ttsConcurrencyPool }),
+  );
 
   const resolveActorAndCheckRateLimit = (c: Context<{ Variables: TunnelVariables }>) => {
     const requestId = c.get("requestId");
