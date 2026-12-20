@@ -246,7 +246,7 @@ Send these headers on every call (`POST`, `GET`, and `DELETE`):
 
 An integration is complete when all of the following are verified:
 
-- [ ] Server/Worker proxy routes exist for chat stream (`POST`), session sync (`GET`), and session delete (`DELETE`) with zero credentials in browser bundles.
+- [ ] Server/Worker proxy routes exist for chat stream (`POST`), optional session listing (`GET /v1/sessions`), session sync (`GET /v1/sessions/:id`), and session delete (`DELETE /v1/sessions/:id`) with zero credentials in browser bundles—or use `@one-connector/client` (`pnpm add "github:max8hine/one-connector#v0.1.0&path:packages/client"`) / OpenAI SDK (`POST /v1/chat/completions`).
 - [ ] Auth headers switch cleanly between local Bearer (`http://127.0.0.1:4310`) and production Cloudflare Access Service Token headers via env vars.
 - [ ] `X-Request-Id`, `X-Source-Feature`, and consistent `X-End-User-Id` / `X-End-User-Ip` headers are forwarded on every request.
 - [ ] SSE parser handles chunk boundaries, ignores `:` heartbeat comments, persists `meta.sessionId` immediately on `meta`, streams `delta.text`, and saves `done.title`.
@@ -370,15 +370,15 @@ Strictly passive—never spawns a CLI turn or interactive login. Returns uptime,
 
 ### Admin Endpoints (`127.0.0.1:4311` only)
 
-- `GET /` (React Monitoring Dashboard — live sessions, logs, active jobs, and local playground)
+- `GET /` (React Monitoring Dashboard — live sessions, transcript drawer, time-series charts, effective config & webhook alerts, logs, active jobs, and local playground)
 - `GET /admin/status`
 - `GET /admin/summary?window=24h|7d&source=...&hideLocal=true|false`
 - `GET /admin/timeseries?window=24h|7d&source=...&hideLocal=true|false`
 - `GET /admin/config` (redacted read-only effective config & per-source policy snapshot)
 - `GET /admin/alerts/status` & `POST /admin/alerts/test` (out-of-band webhook alerts for Discord, Slack, Telegram, or generic JSON)
-- `GET /admin/sessions?source=...&profile=...&hideLocal=true|false&limit=50&offset=0`
+- `GET /admin/sessions?source=...&hideLocal=true|false&limit=50&offset=0`
 - `GET /admin/sessions/:sessionId` & `DELETE /admin/sessions/:sessionId`
-- `GET /admin/logs?source=...&profile=...&status=...&sessionId=...&hideLocal=true|false&limit=50&offset=0`
+- `GET /admin/logs?source=...&status=...&sessionId=...&hideLocal=true|false&limit=50&offset=0`
 - `GET /admin/jobs` & `POST /admin/jobs/:id/cancel`
 - `GET /admin/security`, `POST /admin/security/cutoff`, & `POST /admin/security/resume`
 - `POST /admin/providers/:id/probe`
