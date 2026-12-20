@@ -579,11 +579,14 @@ profiles/
         └── AGENTS.md
 ```
 
-Server-side per-source policy maps in `.env` (never client-selectable):
+Server-side per-source policy maps in `.env` (never client-selectable; profile, model, and prompt-limit maps also accept `source_id:feature` keys matching the `X-Source-Feature` header, falling back `source_id:feature` → `source_id` → global):
 
-- `SOURCE_PROFILE_MAP` — map a `source_id` to a subdirectory inside `PROFILES_DIR` (always inherits global `agy-settings.json`).
-- `SOURCE_MODEL_MAP` / `SOURCE_CLAUDE_MODEL_MAP` — pin specific `antigravity` or `claude-code` models per `source_id` (validated against `AGY_ALLOWED_MODELS` / `CLAUDE_ALLOWED_MODELS`).
-- `SOURCE_RATE_LIMIT_MAP` — override per-actor or source-fallback hourly rate limits per `source_id`.
+- `SOURCE_PROFILE_MAP` — map a `source_id` (or `source_id:feature`) to a subdirectory inside `PROFILES_DIR` (always inherits global `agy-settings.json`).
+- `SOURCE_MODEL_MAP` / `SOURCE_CLAUDE_MODEL_MAP` — pin specific `antigravity` or `claude-code` models per `source_id` (or `source_id:feature`, validated against `AGY_ALLOWED_MODELS` / `CLAUDE_ALLOWED_MODELS`).
+- `MAX_USER_PROMPT_CHARS` / `SOURCE_MAX_PROMPT_CHARS_MAP` — override the default `4,000`-char `userPrompt` ceiling globally or per `source_id` / `source_id:feature` (hard max `32,000`; chat body limit scales automatically while `/v1/images/generate` remains `16 KB`).
+- `SOURCE_RATE_LIMIT_MAP` — override per-actor or source-fallback hourly rate limits per `source_id` (never keyed by `X-Source-Feature`).
+
+For consumer or roleplay traffic, consider raising `UNSAFE_PROMPT_TRIP_THRESHOLD` (e.g. `5`, default `1`) so a single matched prompt still fails with `403 UNSAFE_PROMPT` without tripping the latched global `503 CUTOFF`.
 
 Sessions (`sessionId`) are bound to `(source_id, actor_key, provider_instance_id)` in SQLite—cross-source or cross-user resume/read attempts are rejected with `403`.
 

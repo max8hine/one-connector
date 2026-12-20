@@ -9,8 +9,10 @@ import {
   buildCleanChildEnv,
   mockProviderDriver,
   resolveGlobalProfile,
+  resolveSourceProfile,
   sanitizeSessionTitle,
   signalProcessGroup,
+  sniffImageContentType,
   wrapUntrustedPrompt,
 } from "./index.ts";
 
@@ -121,6 +123,46 @@ describe("resolveGlobalProfile", () => {
   });
 });
 
+describe("resolveSourceProfile", () => {
+  it("resolves sourceId:feature before sourceId and global, inherits global settings, and blocks traversal", () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "oc-source-profile-"));
+    const srcDir = path.join(tmpDir, "sources", "app");
+    const featDir = path.join(tmpDir, "sources", "app-conjure");
+    fs.mkdirSync(srcDir, { recursive: true });
+    fs.mkdirSync(featDir, { recursive: true });
+    fs.writeFileSync(path.join(tmpDir, "AGENTS.md"), "# Global");
+    fs.writeFileSync(path.join(tmpDir, "agy-settings.json"), '{"permissions":{"deny":[]}}');
+    fs.writeFileSync(path.join(srcDir, "AGENTS.md"), "# App");
+    fs.writeFileSync(path.join(featDir, "AGENTS.md"), "# App Conjure");
+
+    const map = {
+      "app-prod": "sources/app",
+      "app-prod:conjure": "sources/app-conjure",
+    };
+
+    try {
+      const featureResolved = resolveSourceProfile(tmpDir, "app-prod", map, "conjure");
+      expect(featureResolved.dir).toBe(featDir);
+      expect(featureResolved.profileName).toBe("sources/app-conjure");
+      expect(featureResolved.settingsPath).toBe(path.join(tmpDir, "agy-settings.json"));
+
+      const fallbackSource = resolveSourceProfile(tmpDir, "app-prod", map, "other-feature");
+      expect(fallbackSource.dir).toBe(srcDir);
+      expect(fallbackSource.settingsPath).toBe(path.join(tmpDir, "agy-settings.json"));
+
+      const fallbackGlobal = resolveSourceProfile(tmpDir, "unknown-prod", map, "conjure");
+      expect(fallbackGlobal.dir).toBe(tmpDir);
+      expect(fallbackGlobal.profileName).toBe("global");
+
+      expect(() => resolveSourceProfile(tmpDir, "bad-prod", { "bad-prod": "../escape" })).toThrow(
+        ProfileNotFoundError,
+      );
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+});
+
 describe("signalProcessGroup", () => {
   it("refuses pid <= 1 to prevent killing self or all user processes", () => {
     expect(() => signalProcessGroup(0, "SIGINT")).toThrow(/not a spawned process group/);
@@ -154,5 +196,61 @@ describe("ProviderRegistry & mockProviderDriver", () => {
     expect(events.some((e) => e.type === "conversation")).toBe(true);
     expect(events.filter((e) => e.type === "delta").length).toBeGreaterThan(0);
     expect(events.at(-1)?.type).toBe("done");
+  });
+
+  it("generates a deterministic 1x1 PNG in mockProviderDriver and honors abort/maxBytes", async () => {
+    const registry = new ProviderRegistry();
+    registry.registerDriver(mockProviderDriver);
+    const instance = registry.registerInstance({
+      instanceId: "mock",
+      driverKind: "mock",
+      timeoutMs: 5_000,
+      config: { chunkDelayMs: 0 },
+    });
+
+    const okRes = await instance.generateImage?.({
+      prompt: "A calm sea",
+      aspectRatio: "4:3",
+      timeoutMs: 5_000,
+      maxBytes: 1024,
+      signal: new AbortController().signal,
+    });
+    expect(okRes?.ok).toBe(true);
+    if (okRes?.ok) {
+      expect(okRes.contentType).toBe("image/png");
+      expect(sniffImageContentType(okRes.bytes)).toBe("image/png");
+    }
+
+    const tooLarge = await instance.generateImage?.({
+      prompt: "Tiny limit",
+      aspectRatio: "1:1",
+      timeoutMs: 5_000,
+      maxBytes: 10,
+      signal: new AbortController().signal,
+    });
+    expect(tooLarge).toMatchObject({ ok: false, code: "IMAGE_TOO_LARGE" });
+
+    const aborted = new AbortController();
+    aborted.abort();
+    const cancelRes = await instance.generateImage?.({
+      prompt: "Cancelled",
+      aspectRatio: "16:9",
+      timeoutMs: 5_000,
+      maxBytes: 1024,
+      signal: aborted.signal,
+    });
+    expect(cancelRes).toMatchObject({ ok: false, code: "CANCELLED" });
+  });
+});
+
+describe("sniffImageContentType", () => {
+  it("detects PNG, JPEG, and WebP magic bytes and rejects invalid/truncated data", () => {
+    expect(
+      sniffImageContentType(new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00])),
+    ).toBe("image/png");
+    expect(sniffImageContentType(new Uint8Array([0xff, 0xd8, 0xff, 0xe0]))).toBe("image/jpeg");
+    expect(sniffImageContentType(Buffer.from("RIFF\x12\x00\x00\x00WEBPVP8 "))).toBe("image/webp");
+    expect(sniffImageContentType(Buffer.from("not an image"))).toBeNull();
+    expect(sniffImageContentType(new Uint8Array([0x89, 0x50]))).toBeNull();
   });
 });

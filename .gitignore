@@ -10,3 +10,4 @@ data/
 .DS_Store
 profiles/**/.gemini/
 profiles/**/.agents/
+profiles/sources/

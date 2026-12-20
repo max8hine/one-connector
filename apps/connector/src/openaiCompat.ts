@@ -20,6 +20,7 @@ import type { SecurityGuard } from "./security/securityGuard.ts";
 import type { TunnelVariables } from "./security/securityMiddleware.ts";
 import {
   resolveSourceEffectiveModel,
+  resolveSourceMaxPromptChars,
   resolveSourcePolicy,
   resolveSourceRateLimits,
 } from "./sourcePolicy.ts";
@@ -90,13 +91,24 @@ export function resolveOpenAIModel(
   deps: Pick<OpenAICompatDeps, "config" | "registry">,
   sourceId: string,
   requestedModel: string,
+  sourceFeature?: string | null,
 ): ResolvedOpenAIModel | null {
-  const effectiveAgyModel = resolveEffectiveAntigravityModel(deps.config, sourceId);
-  const effectiveClaudeModel = resolveSourceEffectiveModel(deps.config, sourceId, "claude-code");
+  const effectiveAgyModel = resolveEffectiveAntigravityModel(deps.config, sourceId, sourceFeature);
+  const effectiveClaudeModel = resolveSourceEffectiveModel(
+    deps.config,
+    sourceId,
+    "claude-code",
+    sourceFeature,
+  );
 
   const direct = deps.registry.getInstance(requestedModel);
   if (direct) {
-    const pinned = resolveSourceEffectiveModel(deps.config, sourceId, direct.driverKind);
+    const pinned = resolveSourceEffectiveModel(
+      deps.config,
+      sourceId,
+      direct.driverKind,
+      sourceFeature,
+    );
     return {
       providerInstanceId: direct.instanceId,
       responseModel: pinned ?? direct.instanceId,
@@ -148,6 +160,7 @@ export function resolveOpenAIModel(
 export function listOpenAIModels(
   deps: Pick<OpenAICompatDeps, "config" | "registry" | "startedAtMs">,
   sourceId: string,
+  sourceFeature?: string | null,
 ): OpenAIModelListResponse {
   const created = Math.floor(deps.startedAtMs / 1_000);
   const seen = new Set<string>();
@@ -165,7 +178,7 @@ export function listOpenAIModels(
     }
   }
 
-  const effectiveAgyModel = resolveEffectiveAntigravityModel(deps.config, sourceId);
+  const effectiveAgyModel = resolveEffectiveAntigravityModel(deps.config, sourceId, sourceFeature);
   if (
     effectiveAgyModel &&
     deps.registry.getInstance("antigravity") &&
@@ -180,7 +193,12 @@ export function listOpenAIModels(
     });
   }
 
-  const effectiveClaudeModel = resolveSourceEffectiveModel(deps.config, sourceId, "claude-code");
+  const effectiveClaudeModel = resolveSourceEffectiveModel(
+    deps.config,
+    sourceId,
+    "claude-code",
+    sourceFeature,
+  );
   if (
     effectiveClaudeModel &&
     deps.registry.getInstance("claude-code") &&
@@ -228,6 +246,7 @@ export function extractOpenAIPromptFromMessages(
   options: {
     readonly allowSystemContext: boolean;
     readonly hasSessionId: boolean;
+    readonly maxUserPromptChars?: number;
   },
 ): ExtractedOpenAIPrompt {
   const conversationTurns: Array<{ role: "user" | "assistant"; text: string }> = [];
@@ -310,12 +329,13 @@ export function extractOpenAIPromptFromMessages(
         : latestUserText;
   }
 
-  if (userPrompt.length > MAX_USER_PROMPT_CHARS) {
+  const maxUserPromptChars = options.maxUserPromptChars ?? MAX_USER_PROMPT_CHARS;
+  if (userPrompt.length > maxUserPromptChars) {
     return {
       ok: false,
       code: "context_length_exceeded",
       param: "messages",
-      message: `Combined prompt exceeds ${MAX_USER_PROMPT_CHARS} characters. Shorten messages or pass X-Session-Id for stateful multi-turn sessions.`,
+      message: `Combined prompt exceeds ${maxUserPromptChars} characters. Shorten messages or pass X-Session-Id for stateful multi-turn sessions.`,
     };
   }
 
@@ -419,7 +439,8 @@ export function handleOpenAIModels(
     });
   }
 
-  return c.json(listOpenAIModels(deps, source.sourceId));
+  const sourceFeature = c.req.header("x-source-feature")?.trim().slice(0, 64) || undefined;
+  return c.json(listOpenAIModels(deps, source.sourceId, sourceFeature));
 }
 
 export async function handleOpenAIChatCompletions(
@@ -533,7 +554,7 @@ export async function handleOpenAIChatCompletions(
 
   let profile;
   try {
-    profile = resolveSourcePolicy(deps.config, source.sourceId).profile;
+    profile = resolveSourcePolicy(deps.config, source.sourceId, sourceFeature).profile;
   } catch (error) {
     if (error instanceof ProfileNotFoundError) {
       return respondOpenAIError(c, 500, {
@@ -545,9 +566,15 @@ export async function handleOpenAIChatCompletions(
     throw error;
   }
 
+  const maxUserPromptChars = resolveSourceMaxPromptChars(
+    deps.config,
+    source.sourceId,
+    sourceFeature,
+  );
   const extracted = extractOpenAIPromptFromMessages(req.messages, {
     allowSystemContext: profile.allowSystemContext,
     hasSessionId: Boolean(sessionId),
+    maxUserPromptChars,
   });
 
   if (!extracted.ok) {
@@ -559,7 +586,7 @@ export async function handleOpenAIChatCompletions(
     });
   }
 
-  const resolvedModel = resolveOpenAIModel(deps, source.sourceId, req.model);
+  const resolvedModel = resolveOpenAIModel(deps, source.sourceId, req.model, sourceFeature);
   if (!resolvedModel) {
     return respondOpenAIError(c, 404, {
       message: `Model "${req.model}" is not available or not allowed by server model pinning.`,

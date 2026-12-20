@@ -217,6 +217,7 @@ export const SourcePolicySummarySchema = z.object({
   profile: z.string(),
   agyModel: z.string().nullable(),
   claudeModel: z.string().nullable(),
+  maxPromptChars: z.number().int().positive(),
   userRateLimitMax: z.number().int().positive(),
   sourceFallbackRateLimitMax: z.number().int().positive(),
 });
@@ -229,6 +230,7 @@ export const EffectiveConfigResponseSchema = z.object({
   maxConcurrentJobs: z.number().int().positive(),
   defaultTurnTimeoutMs: z.number().int().positive(),
   maxOutputChars: z.number().int().positive(),
+  maxUserPromptChars: z.number().int().positive(),
   logRetentionDays: z.number().int().positive(),
   sessionTtlDays: z.number().int().positive(),
   maxSessionsPerUser: z.number().int().nonnegative(),

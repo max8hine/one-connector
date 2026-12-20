@@ -14,10 +14,8 @@ import { AlertService } from "./alerting.ts";
 import { SessionNotFoundError } from "./db.ts";
 import { SecurityGuard } from "./security/securityGuard.ts";
 import { attachLiveTurnState, deleteProviderConversations } from "./sessionHelpers.ts";
-import { buildEffectiveConfigSummary } from "./sourcePolicy.ts";
+import { buildEffectiveConfigSummary, resolveMaxRequestBodyBytes } from "./sourcePolicy.ts";
 import { handleChatStreamRequest, type StreamDeps } from "./streamExecution.ts";
-
-const MAX_REQUEST_BODY_BYTES = 16 * 1024;
 
 export interface AdminServerDeps extends StreamDeps {
   readonly startedAtMs?: number;
@@ -267,11 +265,14 @@ export function createAdminApp(deps: AdminServerDeps): Hono {
     });
   });
 
+  const maxRequestBodyBytes = resolveMaxRequestBodyBytes(deps.config);
+  const maxRequestBodyKb = Math.round(maxRequestBodyBytes / 1024);
+
   app.post(
     "/admin/playground/stream",
     bodyLimit({
-      maxSize: MAX_REQUEST_BODY_BYTES,
-      onError: (c) => c.json({ error: "Request body exceeds 16 KB limit" }, 413),
+      maxSize: maxRequestBodyBytes,
+      onError: (c) => c.json({ error: `Request body exceeds ${maxRequestBodyKb} KB limit` }, 413),
     }),
     (c) =>
       handleChatStreamRequest(c, deps, {

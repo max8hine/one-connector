@@ -2,6 +2,7 @@ import type { StreamErrorCode, Usage } from "@one-connector/contracts";
 
 export type ParsedAgyEvent =
   | { readonly type: "conversation"; readonly providerConversationId: string }
+  | { readonly type: "subagent_conversation"; readonly providerConversationId: string }
   | { readonly type: "delta"; readonly text: string }
   | { readonly type: "result_success"; readonly usage?: Usage }
   | { readonly type: "result_error"; readonly code: StreamErrorCode; readonly message: string };
@@ -102,6 +103,7 @@ export class AgyStreamParser {
   #segmentBuffer = "";
   #segmentHasVisibleText = false;
   #seenConversationId: string | undefined;
+  #seenSubagentIds = new Set<string>();
   #sawTerminalResult = false;
 
   get sawTerminalResult(): boolean {
@@ -188,6 +190,18 @@ export class AgyStreamParser {
       if (agyEvent === "step_update") {
         const stepType = (asString(payload.step_type) ?? "").toLowerCase();
         const state = (asString(payload.state) ?? "").toUpperCase();
+
+        const subagentInfo = asRecord(payload.subagent_info);
+        if (Array.isArray(subagentInfo?.subagents)) {
+          for (const entry of subagentInfo.subagents) {
+            const subRec = asRecord(entry);
+            const subId = subRec ? extractConversationId(subRec) : undefined;
+            if (subId && !this.#seenSubagentIds.has(subId)) {
+              this.#seenSubagentIds.add(subId);
+              out.push({ type: "subagent_conversation", providerConversationId: subId });
+            }
+          }
+        }
 
         if (stepType === "agent_response") {
           const textDelta = asString(payload.text_delta) ?? asString(payload.text);

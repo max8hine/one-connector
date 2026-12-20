@@ -3,6 +3,7 @@ import { z } from "zod";
 export const SLUG_MAX_CHARS = 64;
 export const SLUG_PATTERN = /^[a-zA-Z][a-zA-Z0-9_-]*$/;
 export const MAX_USER_PROMPT_CHARS = 4_000;
+export const HARD_MAX_USER_PROMPT_CHARS = 32_000;
 export const MAX_SYSTEM_CONTEXT_CHARS = 4_000;
 
 export const SlugIdSchema = z

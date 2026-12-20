@@ -4,6 +4,11 @@ import { SessionIdSchema, type HealthResponse } from "@one-connector/contracts";
 import type { AuthService } from "./auth.ts";
 import { SessionNotFoundError, SessionScopeMismatchError } from "./db.ts";
 import {
+  buildImageErrorBody,
+  handleImageGenerateRequest,
+  isImageGenPath,
+} from "./imageExecution.ts";
+import {
   buildOpenAIErrorBody,
   handleOpenAIChatCompletions,
   handleOpenAIModels,
@@ -17,10 +22,10 @@ import {
   type TunnelVariables,
 } from "./security/securityMiddleware.ts";
 import { attachLiveTurnState, deleteProviderConversations } from "./sessionHelpers.ts";
-import { resolveSourceRateLimits } from "./sourcePolicy.ts";
+import { resolveMaxRequestBodyBytes, resolveSourceRateLimits } from "./sourcePolicy.ts";
 import { handleChatStreamRequest, type StreamDeps } from "./streamExecution.ts";
 
-const MAX_REQUEST_BODY_BYTES = 16 * 1024;
+const MAX_IMAGE_REQUEST_BODY_BYTES = 16 * 1024;
 
 export interface TunnelServerDeps extends StreamDeps {
   readonly auth: AuthService;
@@ -50,23 +55,59 @@ export function createTunnelApp(deps: TunnelServerDeps): Hono<{
 
   app.use("/v1/*", createCutoffMiddleware(deps.securityGuard));
 
+  app.onError((err, c) => {
+    if (isImageGenPath(c.req.path)) {
+      return c.json(buildImageErrorBody("PROVIDER_ERROR", "Internal server error"), 500);
+    }
+    if (isOpenAICompatPath(c.req.path)) {
+      return c.json(
+        buildOpenAIErrorBody({
+          message: "Internal server error",
+          type: "server_error",
+          code: "internal_error",
+        }),
+        500,
+      );
+    }
+    console.error("[one-connector] Unhandled tunnel error:", err);
+    return c.json({ error: "Internal server error" }, 500);
+  });
+
+  const maxRequestBodyBytes = resolveMaxRequestBodyBytes(deps.config);
+  const maxRequestBodyKb = Math.round(maxRequestBodyBytes / 1024);
+
   app.use(
     "/v1/*",
     bodyLimit({
-      maxSize: MAX_REQUEST_BODY_BYTES,
+      maxSize: maxRequestBodyBytes,
       onError: (c) => {
+        if (isImageGenPath(c.req.path)) {
+          return c.json(
+            buildImageErrorBody("PAYLOAD_TOO_LARGE", "Request body exceeds 16 KB limit"),
+            413,
+          );
+        }
         if (isOpenAICompatPath(c.req.path)) {
           return c.json(
             buildOpenAIErrorBody({
-              message: "Request body exceeds 16 KB limit",
+              message: `Request body exceeds ${maxRequestBodyKb} KB limit`,
               type: "invalid_request_error",
               code: "request_too_large",
             }),
             413,
           );
         }
-        return c.json({ error: "Request body exceeds 16 KB limit" }, 413);
+        return c.json({ error: `Request body exceeds ${maxRequestBodyKb} KB limit` }, 413);
       },
+    }),
+  );
+
+  app.use(
+    "/v1/images/generate",
+    bodyLimit({
+      maxSize: MAX_IMAGE_REQUEST_BODY_BYTES,
+      onError: (c) =>
+        c.json(buildImageErrorBody("PAYLOAD_TOO_LARGE", "Request body exceeds 16 KB limit"), 413),
     }),
   );
 
@@ -91,6 +132,8 @@ export function createTunnelApp(deps: TunnelServerDeps): Hono<{
       parsedRequest: c.get("parsedChatRequest"),
     });
   });
+
+  app.post("/v1/images/generate", (c) => handleImageGenerateRequest(c, deps));
 
   app.get("/v1/models", (c) => handleOpenAIModels(c, deps));
 

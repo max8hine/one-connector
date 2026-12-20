@@ -1,7 +1,19 @@
 import crypto from "node:crypto";
 import { z } from "zod";
 import type { ProviderCapabilities, ProviderStatusSnapshot } from "@one-connector/contracts";
-import type { ProviderDriver, ProviderTurnEvent, ProviderTurnInput } from "./types.ts";
+import type {
+  ProviderDriver,
+  ProviderImageInput,
+  ProviderImageResult,
+  ProviderTurnEvent,
+  ProviderTurnInput,
+} from "./types.ts";
+
+// Valid 1x1 transparent PNG (67 bytes) for deterministic mock image generation.
+const MOCK_PNG_BYTES = Buffer.from(
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=",
+  "base64",
+);
 
 const MockDriverConfigSchema = z.object({
   chunkDelayMs: z.number().int().nonnegative().default(15),
@@ -14,6 +26,7 @@ const MOCK_CAPABILITIES: ProviderCapabilities = {
   sessionResume: true,
   systemPromptFlag: false,
   compaction: false,
+  imageGeneration: true,
 };
 
 function sleep(ms: number, signal: AbortSignal): Promise<void> {
@@ -99,6 +112,33 @@ export const mockProviderDriver: ProviderDriver<MockDriverConfig> = {
           type: "done",
           usage: { inputTokens: 12, outputTokens: chunks.length },
           exitCode: 0,
+        };
+      },
+      async generateImage(input: ProviderImageInput): Promise<ProviderImageResult> {
+        if (input.signal.aborted) {
+          return { ok: false, code: "CANCELLED", message: "Image generation cancelled" };
+        }
+        try {
+          if (config.chunkDelayMs > 0) {
+            await sleep(config.chunkDelayMs, input.signal);
+          }
+        } catch {
+          return { ok: false, code: "CANCELLED", message: "Image generation cancelled" };
+        }
+        if (MOCK_PNG_BYTES.byteLength > input.maxBytes) {
+          return {
+            ok: false,
+            code: "IMAGE_TOO_LARGE",
+            message: `Generated image exceeded ${input.maxBytes} byte limit`,
+          };
+        }
+        return {
+          ok: true,
+          bytes: new Uint8Array(MOCK_PNG_BYTES),
+          contentType: "image/png",
+          usage: { inputTokens: 12, outputTokens: 1 },
+          exitCode: 0,
+          providerConversationId: `mock-img-${crypto.randomUUID()}`,
         };
       },
     };

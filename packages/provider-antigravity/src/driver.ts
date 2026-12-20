@@ -10,9 +10,11 @@ import {
   resolveExecutableOnPath,
   terminateProcessGroup,
   type ProviderDriver,
+  type ProviderImageInput,
   type ProviderTurnEvent,
   type ProviderTurnInput,
 } from "@one-connector/provider-core";
+import { SAFE_CONVERSATION_ID_RE, runAntigravityImageGeneration } from "./image.ts";
 import { AgyStreamParser, classifyProviderErrorCode } from "./ndjsonParser.ts";
 
 export const AgyEffortSchema = z.enum(["none", "low", "medium", "high", "xhigh", "max"]);
@@ -32,6 +34,7 @@ const ANTIGRAVITY_CAPABILITIES: ProviderCapabilities = {
   sessionResume: true,
   systemPromptFlag: false,
   compaction: false,
+  imageGeneration: true,
 };
 
 export interface BuildAgyPrintArgsInput {
@@ -379,9 +382,7 @@ export const antigravityProviderDriver: ProviderDriver<AntigravityDriverConfig> 
     const deleteConversations = async (conversationIds: readonly string[]): Promise<void> => {
       const validIds = Array.from(
         new Set(
-          conversationIds
-            .map((id) => id.trim())
-            .filter((id) => /^[a-zA-Z0-9][a-zA-Z0-9_-]{7,127}$/.test(id)),
+          conversationIds.map((id) => id.trim()).filter((id) => SAFE_CONVERSATION_ID_RE.test(id)),
         ),
       );
       if (validIds.length === 0) return;
@@ -446,6 +447,24 @@ export const antigravityProviderDriver: ProviderDriver<AntigravityDriverConfig> 
       });
     };
 
+    const generateImage = (input: ProviderImageInput) =>
+      runAntigravityImageGeneration({
+        input,
+        configuredBinary,
+        envOverrides,
+        resolvedModel,
+        buildArgs: ({ wrappedPrompt, timeoutMs, settingsPath, model }) =>
+          buildAgyPrintArgs({
+            wrappedPrompt,
+            timeoutMs,
+            settingsPath,
+            model,
+            effort: config.effort,
+            extraArgs: config.extraArgs,
+          }),
+        deleteConversations,
+      });
+
     return {
       instanceId,
       driverKind: "antigravity",
@@ -453,6 +472,7 @@ export const antigravityProviderDriver: ProviderDriver<AntigravityDriverConfig> 
       passiveCheck,
       activeProbe,
       streamTurn,
+      generateImage,
       deleteConversations,
     };
   },

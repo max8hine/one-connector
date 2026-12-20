@@ -43,8 +43,9 @@ export function resolveGlobalProfile(profileDir: string): ResolvedProfile {
 }
 
 /**
- * Resolves an optional per-source profile subdirectory strictly confined inside
- * `profilesDir`, falling back to the global profile when unmapped.
+ * Resolves an optional per-source (or `sourceId:feature`) profile subdirectory
+ * strictly confined inside `profilesDir`, falling back to `sourceId`, then to
+ * the global profile when unmapped.
  * Settings files (`agy-settings.json`) always inherit from the global profile if
  * omitted in the source directory so locked-down tool permissions are preserved.
  */
@@ -52,12 +53,17 @@ export function resolveSourceProfile(
   profilesDir: string,
   sourceId: string,
   sourceProfileMap?: Readonly<Record<string, string>>,
+  sourceFeature?: string | null,
 ): ResolvedProfile {
   const globalProfile = resolveGlobalProfile(profilesDir);
+  const feature = sourceFeature?.trim();
+  const featureKey = feature ? `${sourceId}:${feature}` : undefined;
   const mappedSubdir =
-    sourceProfileMap && Object.hasOwn(sourceProfileMap, sourceId)
-      ? sourceProfileMap[sourceId]
-      : undefined;
+    sourceProfileMap && featureKey && Object.hasOwn(sourceProfileMap, featureKey)
+      ? sourceProfileMap[featureKey]
+      : sourceProfileMap && Object.hasOwn(sourceProfileMap, sourceId)
+        ? sourceProfileMap[sourceId]
+        : undefined;
 
   if (!mappedSubdir) {
     return globalProfile;

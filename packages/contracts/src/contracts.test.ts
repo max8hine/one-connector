@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vite-plus/test";
 import {
   ChatStreamRequestSchema,
+  ImageGenerateErrorResponseSchema,
+  ImageGenerateRequestSchema,
   MAX_USER_PROMPT_CHARS,
   OpenAIChatCompletionChunkSchema,
   OpenAIChatCompletionRequestSchema,
@@ -8,6 +10,7 @@ import {
   OpenAIModelListResponseSchema,
   SessionDetailResponseSchema,
   StreamEventSchema,
+  createChatStreamRequestSchema,
 } from "./index.ts";
 
 describe("ChatStreamRequestSchema", () => {
@@ -45,6 +48,22 @@ describe("ChatStreamRequestSchema", () => {
       userPrompt: "a".repeat(MAX_USER_PROMPT_CHARS + 1),
     });
     expect(parsed.success).toBe(false);
+  });
+
+  it("supports custom prompt ceilings via createChatStreamRequestSchema", () => {
+    const schema = createChatStreamRequestSchema(12_000);
+    expect(
+      schema.safeParse({
+        provider: "antigravity",
+        userPrompt: "a".repeat(12_000),
+      }).success,
+    ).toBe(true);
+    expect(
+      schema.safeParse({
+        provider: "antigravity",
+        userPrompt: "a".repeat(12_001),
+      }).success,
+    ).toBe(false);
   });
 
   it("rejects non-UUID sessionId", () => {
@@ -193,6 +212,69 @@ describe("OpenAI compatibility schemas", () => {
         data: [
           { id: "antigravity", object: "model", created: 1_700_000_000, owned_by: "one-connector" },
         ],
+      }).success,
+    ).toBe(true);
+  });
+});
+
+describe("ImageGenerateRequestSchema", () => {
+  it("accepts valid 4:3, 16:9, and 1:1 requests", () => {
+    for (const aspectRatio of ["4:3", "16:9", "1:1"] as const) {
+      const parsed = ImageGenerateRequestSchema.safeParse({
+        provider: "antigravity",
+        prompt: "Minimalist watercolor lighthouse at dawn",
+        aspectRatio,
+      });
+      expect(parsed.success).toBe(true);
+    }
+  });
+
+  it("rejects invalid aspectRatio, empty prompt, missing provider, and oversized prompt", () => {
+    expect(
+      ImageGenerateRequestSchema.safeParse({
+        provider: "antigravity",
+        prompt: "Sunset",
+        aspectRatio: "3:2",
+      }).success,
+    ).toBe(false);
+
+    expect(
+      ImageGenerateRequestSchema.safeParse({
+        provider: "antigravity",
+        prompt: "   ",
+        aspectRatio: "1:1",
+      }).success,
+    ).toBe(false);
+
+    expect(
+      ImageGenerateRequestSchema.safeParse({
+        prompt: "Sunset",
+        aspectRatio: "1:1",
+      }).success,
+    ).toBe(false);
+
+    expect(
+      ImageGenerateRequestSchema.safeParse({
+        provider: "antigravity",
+        prompt: "a".repeat(MAX_USER_PROMPT_CHARS + 1),
+        aspectRatio: "16:9",
+      }).success,
+    ).toBe(false);
+  });
+
+  it("validates structured image error payloads", () => {
+    expect(
+      ImageGenerateErrorResponseSchema.safeParse({
+        type: "error",
+        code: "NO_IMAGE_GENERATED",
+        message: "No image produced",
+      }).success,
+    ).toBe(true);
+    expect(
+      ImageGenerateErrorResponseSchema.safeParse({
+        type: "error",
+        code: "PAYLOAD_TOO_LARGE",
+        message: "Body too large",
       }).success,
     ).toBe(true);
   });

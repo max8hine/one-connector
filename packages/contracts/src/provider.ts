@@ -6,6 +6,7 @@ export const ProviderCapabilitiesSchema = z.object({
   sessionResume: z.boolean(),
   systemPromptFlag: z.boolean(),
   compaction: z.boolean(),
+  imageGeneration: z.boolean().optional(),
 });
 
 export type ProviderCapabilities = z.infer<typeof ProviderCapabilitiesSchema>;

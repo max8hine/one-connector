@@ -119,6 +119,10 @@ export function EffectiveConfigPanel({
               </dd>
             </div>
             <div className="flex justify-between gap-2">
+              <dt className="text-zinc-500">max prompt</dt>
+              <dd className="text-zinc-900">{config.maxUserPromptChars} chars</dd>
+            </div>
+            <div className="flex justify-between gap-2">
               <dt className="text-zinc-500">actor / fallback</dt>
               <dd className="text-zinc-900">
                 {config.rateLimits.userRateLimitMax} /{" "}
@@ -242,6 +246,7 @@ export function EffectiveConfigPanel({
                   <th className="py-1.5 pr-3 font-medium">Profile</th>
                   <th className="py-1.5 pr-3 font-medium">AGY Model</th>
                   <th className="py-1.5 pr-3 font-medium">Claude Model</th>
+                  <th className="py-1.5 pr-3 font-medium">Max Prompt</th>
                   <th className="py-1.5 font-medium">Rate Limits (user / fallback)</th>
                 </tr>
               </thead>
@@ -252,6 +257,7 @@ export function EffectiveConfigPanel({
                     <td className="py-1.5 pr-3">{src.profile}</td>
                     <td className="py-1.5 pr-3">{src.agyModel ?? "default"}</td>
                     <td className="py-1.5 pr-3">{src.claudeModel ?? "—"}</td>
+                    <td className="py-1.5 pr-3">{src.maxPromptChars} chars</td>
                     <td className="py-1.5">
                       {src.userRateLimitMax} / {src.sourceFallbackRateLimitMax}
                     </td>

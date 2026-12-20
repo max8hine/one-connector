@@ -1,12 +1,17 @@
 import crypto from "node:crypto";
 import type { MiddlewareHandler } from "hono";
-import { ChatStreamRequestSchema, type ChatStreamRequest } from "@one-connector/contracts";
+import {
+  MAX_USER_PROMPT_CHARS,
+  createChatStreamRequestSchema,
+  type ChatStreamRequest,
+} from "@one-connector/contracts";
 import { AuthError, type AuthService, type AuthenticatedSource } from "../auth.ts";
 import type { ConnectorConfig } from "../config.ts";
 import type { ConnectorDatabase } from "../db.ts";
 import type { JobManager } from "../jobManager.ts";
+import { buildImageErrorBody, isImageGenPath } from "../imageExecution.ts";
 import { buildOpenAIErrorBody, isOpenAICompatPath } from "../openaiCompat.ts";
-import { resolveSourceRateLimits } from "../sourcePolicy.ts";
+import { resolveSourceMaxPromptChars, resolveSourceRateLimits } from "../sourcePolicy.ts";
 import type { SecurityGuard } from "./securityGuard.ts";
 
 export type TunnelVariables = {
@@ -81,6 +86,12 @@ export function createAuthMiddleware(
       const message = error instanceof AuthError ? error.message : "Authentication failed";
       const statusCode = error instanceof AuthError ? error.statusCode : 401;
       deps.securityGuard.recordAuthFailure({ requestId, detail: message });
+      if (isImageGenPath(c.req.path)) {
+        return c.json(
+          buildImageErrorBody(statusCode === 403 ? "FORBIDDEN" : "UNAUTHORIZED", message),
+          statusCode,
+        );
+      }
       if (isOpenAICompatPath(c.req.path)) {
         return c.json(
           buildOpenAIErrorBody({
@@ -161,7 +172,10 @@ export function createRequestGuardMiddleware(
       return c.json({ error: "Invalid JSON request body" }, 400);
     }
 
-    const parsed = ChatStreamRequestSchema.safeParse(rawBody);
+    const maxPromptChars = deps.config
+      ? resolveSourceMaxPromptChars(deps.config, source.sourceId, sourceFeature)
+      : MAX_USER_PROMPT_CHARS;
+    const parsed = createChatStreamRequestSchema(maxPromptChars).safeParse(rawBody);
     if (!parsed.success) {
       return c.json(
         {

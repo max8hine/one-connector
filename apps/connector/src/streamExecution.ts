@@ -3,7 +3,7 @@ import type { Context } from "hono";
 import { streamSSE } from "hono/streaming";
 import {
   type ChatStreamRequest,
-  ChatStreamRequestSchema,
+  createChatStreamRequestSchema,
   type RequestStatus,
   type SourceType,
   type StreamErrorCode,
@@ -23,6 +23,7 @@ import type { SecurityGuard } from "./security/securityGuard.ts";
 import { deleteProviderConversations } from "./sessionHelpers.ts";
 import {
   resolveSourceEffectiveModel,
+  resolveSourceMaxPromptChars,
   resolveSourcePinnedModel,
   resolveSourcePolicy,
 } from "./sourcePolicy.ts";
@@ -205,8 +206,9 @@ export interface StartConnectorTurnParams {
 export function resolveEffectiveAntigravityModel(
   config: ConnectorConfig,
   sourceId: string,
+  sourceFeature?: string | null,
 ): string | undefined {
-  return resolveSourceEffectiveModel(config, sourceId, "antigravity");
+  return resolveSourceEffectiveModel(config, sourceId, "antigravity", sourceFeature);
 }
 
 /**
@@ -226,7 +228,7 @@ export function startConnectorTurn(
 
   let sourcePolicy;
   try {
-    sourcePolicy = resolveSourcePolicy(deps.config, params.sourceId);
+    sourcePolicy = resolveSourcePolicy(deps.config, params.sourceId, params.sourceFeature);
   } catch (error) {
     if (error instanceof ProfileNotFoundError) {
       return {
@@ -420,12 +422,18 @@ export function startConnectorTurn(
     generateTitle: params.generateTitle,
   });
 
-  const sourceModel = resolveSourcePinnedModel(deps.config, params.sourceId, instance.driverKind);
+  const sourceModel = resolveSourcePinnedModel(
+    deps.config,
+    params.sourceId,
+    instance.driverKind,
+    params.sourceFeature,
+  );
 
   const effectiveModel = resolveSourceEffectiveModel(
     deps.config,
     params.sourceId,
     instance.driverKind,
+    params.sourceFeature,
   );
 
   const runDetachedTurn = async (): Promise<TurnCompletionResult> => {
@@ -644,7 +652,8 @@ export async function handleChatStreamRequest(
       return c.json({ error: "Invalid JSON request body" }, 400);
     }
 
-    const parsed = ChatStreamRequestSchema.safeParse(rawBody);
+    const maxPromptChars = resolveSourceMaxPromptChars(deps.config, source.sourceId, sourceFeature);
+    const parsed = createChatStreamRequestSchema(maxPromptChars).safeParse(rawBody);
     if (!parsed.success) {
       return c.json(
         {

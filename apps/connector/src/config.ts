@@ -1,5 +1,9 @@
 import path from "node:path";
-import type { AlertChannelFormat } from "@one-connector/contracts";
+import {
+  HARD_MAX_USER_PROMPT_CHARS,
+  MAX_USER_PROMPT_CHARS,
+  type AlertChannelFormat,
+} from "@one-connector/contracts";
 import { type AgyEffort, AgyEffortSchema } from "@one-connector/provider-antigravity";
 
 export interface SourceRateLimitOverride {
@@ -32,12 +36,16 @@ export interface SecurityConfig {
   readonly outputLimitTripThreshold: number;
 }
 
+export const DEFAULT_IMAGE_GEN_TIMEOUT_MS = 85_000;
+
 export interface ConnectorConfig {
   readonly tunnelPort: number;
   readonly adminPort: number;
   readonly maxConcurrentJobs: number;
   readonly defaultTurnTimeoutMs: number;
+  readonly imageGenTimeoutMs?: number;
   readonly maxOutputChars: number;
+  readonly maxUserPromptChars: number;
   readonly dbPath: string;
   readonly profilesDir: string;
   readonly webDistDir: string;
@@ -53,8 +61,10 @@ export interface ConnectorConfig {
   readonly sourceClaudeModelMap?: Readonly<Record<string, string>>;
   readonly sourceProfileMap?: Readonly<Record<string, string>>;
   readonly sourceRateLimitMap?: Readonly<Record<string, SourceRateLimitOverride>>;
+  readonly sourceMaxPromptCharsMap?: Readonly<Record<string, number>>;
   readonly agyBinaryPath?: string;
   readonly agyDefaultModel?: string;
+  readonly agyImageModel?: string;
   readonly agyAllowedModels?: readonly string[];
   readonly agyEffort?: AgyEffort;
   readonly agyHome?: string;
@@ -78,6 +88,54 @@ function parseNonNegativeIntEnv(value: string | undefined, fallback: number): nu
   if (value === undefined || value.trim().length === 0) return fallback;
   const parsed = Number.parseInt(value, 10);
   return Number.isFinite(parsed) && parsed >= 0 ? parsed : fallback;
+}
+
+function parseBoundedIntEnv(
+  value: string | undefined,
+  fallback: number,
+  envName: string,
+  min: number,
+  max: number,
+): number {
+  if (value === undefined || value.trim().length === 0) return fallback;
+  const trimmed = value.trim();
+  if (!/^-?\d+$/.test(trimmed)) {
+    throw new Error(
+      `Invalid ${envName} (${trimmed}): must be an integer between ${min} and ${max}`,
+    );
+  }
+  const parsed = Number.parseInt(trimmed, 10);
+  if (!Number.isSafeInteger(parsed) || parsed < min || parsed > max) {
+    throw new Error(`Invalid ${envName} (${trimmed}): must be between ${min} and ${max}`);
+  }
+  return parsed;
+}
+
+function parseSourceMaxPromptCharsMap(raw: string | undefined): Record<string, number> {
+  if (!raw || raw.trim().length === 0) return {};
+  const parsed: unknown = JSON.parse(raw);
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    throw new Error(
+      "SOURCE_MAX_PROMPT_CHARS_MAP must be a JSON object mapping source/feature keys to positive integers",
+    );
+  }
+  const result: Record<string, number> = {};
+  for (const [key, value] of Object.entries(parsed)) {
+    const trimmedKey = key.trim();
+    if (
+      !trimmedKey ||
+      typeof value !== "number" ||
+      !Number.isInteger(value) ||
+      value < 1 ||
+      value > HARD_MAX_USER_PROMPT_CHARS
+    ) {
+      throw new Error(
+        `Invalid SOURCE_MAX_PROMPT_CHARS_MAP[${key}]: expected integer between 1 and ${HARD_MAX_USER_PROMPT_CHARS}`,
+      );
+    }
+    result[trimmedKey] = value;
+  }
+  return result;
 }
 
 function parseStringMap(raw: string | undefined, envName: string): Record<string, string> {
@@ -218,6 +276,7 @@ export function loadConfig(
 ): ConnectorConfig {
   const localApiKey = env.LOCAL_API_KEY ?? "";
   const agyDefaultModel = env.AGY_DEFAULT_MODEL?.trim() || undefined;
+  const agyImageModel = env.AGY_IMAGE_MODEL?.trim() || undefined;
   const agyAllowedModels = parseAllowedModels(env.AGY_ALLOWED_MODELS);
   const agyEffort = parseAgyEffort(env.AGY_EFFORT);
   const sourceModelMap = parseStringMap(env.SOURCE_MODEL_MAP, "SOURCE_MODEL_MAP");
@@ -227,6 +286,14 @@ export function loadConfig(
   );
   const sourceProfileMap = parseStringMap(env.SOURCE_PROFILE_MAP, "SOURCE_PROFILE_MAP");
   const sourceRateLimitMap = parseSourceRateLimitMap(env.SOURCE_RATE_LIMIT_MAP);
+  const sourceMaxPromptCharsMap = parseSourceMaxPromptCharsMap(env.SOURCE_MAX_PROMPT_CHARS_MAP);
+  const maxUserPromptChars = parseBoundedIntEnv(
+    env.MAX_USER_PROMPT_CHARS,
+    MAX_USER_PROMPT_CHARS,
+    "MAX_USER_PROMPT_CHARS",
+    1,
+    HARD_MAX_USER_PROMPT_CHARS,
+  );
   const rawAgyHome = env.AGY_HOME?.trim();
   const agyHome = rawAgyHome ? path.resolve(repoRoot, rawAgyHome) : undefined;
   const enableClaudeProvider = env.ENABLE_CLAUDE_PROVIDER === "true";
@@ -256,6 +323,11 @@ export function loadConfig(
         `AGY_DEFAULT_MODEL (${agyDefaultModel ?? "unset"}) must be one of AGY_ALLOWED_MODELS (${agyAllowedModels.join(", ")})`,
       );
     }
+    if (agyImageModel && !agyAllowedModels.includes(agyImageModel)) {
+      throw new Error(
+        `AGY_IMAGE_MODEL (${agyImageModel}) must be one of AGY_ALLOWED_MODELS (${agyAllowedModels.join(", ")})`,
+      );
+    }
     for (const [sourceId, model] of Object.entries(sourceModelMap)) {
       if (!agyAllowedModels.includes(model)) {
         throw new Error(
@@ -268,6 +340,12 @@ export function loadConfig(
   if (agyEffort && agyDefaultModel && EFFORT_SUFFIXED_MODEL_RE.test(agyDefaultModel)) {
     throw new Error(
       `AGY_EFFORT (${agyEffort}) conflicts with effort-suffixed AGY_DEFAULT_MODEL (${agyDefaultModel}); omit AGY_EFFORT or use an unsuffixed base model`,
+    );
+  }
+
+  if (agyEffort && agyImageModel && EFFORT_SUFFIXED_MODEL_RE.test(agyImageModel)) {
+    throw new Error(
+      `AGY_EFFORT (${agyEffort}) conflicts with effort-suffixed AGY_IMAGE_MODEL (${agyImageModel}); omit AGY_EFFORT or use an unsuffixed base model`,
     );
   }
 
@@ -286,7 +364,9 @@ export function loadConfig(
     adminPort: parseIntEnv(env.ADMIN_PORT, 4311),
     maxConcurrentJobs: parseIntEnv(env.MAX_CONCURRENT_JOBS, 2),
     defaultTurnTimeoutMs: parseIntEnv(env.DEFAULT_TURN_TIMEOUT_MS, 60_000),
+    imageGenTimeoutMs: parseIntEnv(env.IMAGE_GEN_TIMEOUT_MS, DEFAULT_IMAGE_GEN_TIMEOUT_MS),
     maxOutputChars: parseIntEnv(env.MAX_OUTPUT_CHARS, 64_000),
+    maxUserPromptChars,
     dbPath: path.resolve(repoRoot, env.DB_PATH ?? "./data/connector.db"),
     profilesDir: path.resolve(repoRoot, env.PROFILES_DIR ?? "./profiles"),
     webDistDir: path.resolve(repoRoot, "./apps/web/dist"),
@@ -302,8 +382,10 @@ export function loadConfig(
     sourceClaudeModelMap,
     sourceProfileMap,
     sourceRateLimitMap,
+    sourceMaxPromptCharsMap,
     agyBinaryPath: env.AGY_BINARY_PATH || undefined,
     agyDefaultModel,
+    agyImageModel,
     agyAllowedModels,
     agyEffort,
     agyHome,

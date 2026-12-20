@@ -8,25 +8,29 @@ import {
 
 export const MAX_SESSION_TITLE_CHARS = 60;
 
-export const ChatStreamRequestSchema = z.object({
-  provider: ProviderInstanceIdSchema,
-  userPrompt: z
-    .string()
-    .trim()
-    .min(1, "userPrompt must not be empty")
-    .max(MAX_USER_PROMPT_CHARS, `userPrompt must be at most ${MAX_USER_PROMPT_CHARS} characters`),
-  sessionId: SessionIdSchema.optional(),
-  generateTitle: z.boolean().optional(),
-  systemContext: z
-    .string()
-    .trim()
-    .min(1)
-    .max(
-      MAX_SYSTEM_CONTEXT_CHARS,
-      `systemContext must be at most ${MAX_SYSTEM_CONTEXT_CHARS} characters`,
-    )
-    .optional(),
-});
+export function createChatStreamRequestSchema(maxUserPromptChars = MAX_USER_PROMPT_CHARS) {
+  return z.object({
+    provider: ProviderInstanceIdSchema,
+    userPrompt: z
+      .string()
+      .trim()
+      .min(1, "userPrompt must not be empty")
+      .max(maxUserPromptChars, `userPrompt must be at most ${maxUserPromptChars} characters`),
+    sessionId: SessionIdSchema.optional(),
+    generateTitle: z.boolean().optional(),
+    systemContext: z
+      .string()
+      .trim()
+      .min(1)
+      .max(
+        MAX_SYSTEM_CONTEXT_CHARS,
+        `systemContext must be at most ${MAX_SYSTEM_CONTEXT_CHARS} characters`,
+      )
+      .optional(),
+  });
+}
+
+export const ChatStreamRequestSchema = createChatStreamRequestSchema(MAX_USER_PROMPT_CHARS);
 
 export type ChatStreamRequest = z.infer<typeof ChatStreamRequestSchema>;
 

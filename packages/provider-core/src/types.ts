@@ -1,4 +1,7 @@
 import type {
+  ImageAspectRatio,
+  ImageContentType,
+  ImageGenerateErrorCode,
   ProviderCapabilities,
   ProviderDriverKind,
   ProviderInstanceId,
@@ -7,6 +10,36 @@ import type {
   Usage,
 } from "@one-connector/contracts";
 import type { ZodType, ZodTypeDef } from "zod";
+
+export interface ProviderImageInput {
+  readonly prompt: string;
+  readonly aspectRatio: ImageAspectRatio;
+  readonly settingsPath?: string;
+  readonly model?: string;
+  readonly timeoutMs: number;
+  readonly maxBytes: number;
+  readonly signal: AbortSignal;
+  readonly onPid?: (pid: number) => void;
+}
+
+export type ProviderImageResult =
+  | {
+      readonly ok: true;
+      readonly bytes: Uint8Array;
+      readonly contentType: ImageContentType;
+      readonly usage?: Usage;
+      readonly exitCode?: number;
+      readonly stderrTail?: string;
+      readonly providerConversationId?: string;
+    }
+  | {
+      readonly ok: false;
+      readonly code: ImageGenerateErrorCode;
+      readonly message: string;
+      readonly exitCode?: number;
+      readonly stderrTail?: string;
+      readonly providerConversationId?: string;
+    };
 
 export interface ProviderTurnInput {
   readonly wrappedPrompt: string;
@@ -44,6 +77,7 @@ export interface ProviderInstance {
   passiveCheck(): Promise<ProviderStatusSnapshot>;
   activeProbe(profileDir: string): Promise<ProviderStatusSnapshot>;
   streamTurn(input: ProviderTurnInput): AsyncIterable<ProviderTurnEvent>;
+  generateImage?(input: ProviderImageInput): Promise<ProviderImageResult>;
   deleteConversations?(conversationIds: readonly string[]): Promise<void>;
 }
 
