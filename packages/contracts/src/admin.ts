@@ -48,6 +48,7 @@ export const RequestLogRowSchema = z.object({
   input_tokens: z.number().int().nonnegative().nullable(),
   output_tokens: z.number().int().nonnegative().nullable(),
   prompt_preview: z.string().nullable(),
+  full_prompt: z.string().nullable().optional(),
   error_message: z.string().nullable(),
   stderr_tail: z.string().nullable(),
   created_at: z.string(),

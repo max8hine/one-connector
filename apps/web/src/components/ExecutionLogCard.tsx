@@ -83,7 +83,9 @@ export function ExecutionLogCard({
             isExpanded ? "" : "line-clamp-4"
           }`}
         >
-          {log.prompt_preview || <span className="italic text-zinc-400">No prompt preview</span>}
+          {(isExpanded && log.full_prompt) || log.prompt_preview || log.full_prompt || (
+            <span className="italic text-zinc-400">No prompt preview</span>
+          )}
         </p>
 
         {/* Inline error summary if failed */}

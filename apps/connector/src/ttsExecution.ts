@@ -288,7 +288,7 @@ export async function handleOpenAISpeechRequest(
       promptPreview,
       errorMessage: inspection.reason ?? "Blocked unsafe prompt",
     });
-    deps.jobManager.publishLogCreated(blockedRow);
+    deps.jobManager.publishLogCreated({ ...blockedRow, full_prompt: req.input });
 
     return respondOpenAIError(c, 403, {
       message: "Request rejected by connector safety policy.",
@@ -323,7 +323,7 @@ export async function handleOpenAISpeechRequest(
       promptPreview,
       errorMessage: "TTS concurrency pool at capacity",
     });
-    deps.jobManager.publishLogCreated(busyRow);
+    deps.jobManager.publishLogCreated({ ...busyRow, full_prompt: req.input });
 
     return respondOpenAIError(c, 429, {
       message: "TTS service is currently busy; please retry shortly.",
@@ -407,7 +407,7 @@ export async function handleOpenAISpeechRequest(
       promptPreview,
       errorMessage: outcome.errorMessage ?? null,
     });
-    deps.jobManager.publishLogCreated(logRow);
+    deps.jobManager.publishLogCreated({ ...logRow, full_prompt: req.input });
     slot.release();
 
     if (source.sourceType === "tunnel") {

@@ -61,7 +61,7 @@ import { PlaygroundDrawer } from "./components/PlaygroundDrawer";
 import { SessionCard } from "./components/SessionCard";
 import { SessionTranscriptDrawer } from "./components/SessionTranscriptDrawer";
 import { TimeSeriesCharts } from "./components/TimeSeriesCharts";
-import { TtsSessionDetailDrawer } from "./components/TtsSessionDetailDrawer";
+import { TtsSessionDetailPanel } from "./components/TtsSessionDetailPanel";
 import { formatClockTime, formatDurationMs, formatTokens, formatUptime, shortId } from "./format";
 
 function SourceBadge({
@@ -314,11 +314,11 @@ export function App() {
     return unsubscribe;
   }, [windowRange]);
 
-  const selectedDetailSession = useMemo(
-    () => sessions.find((s) => s.session_id === transcriptSessionId) ?? null,
-    [sessions, transcriptSessionId],
+  const selectedSession = useMemo(
+    () => sessions.find((s) => s.session_id === selectedSessionId) ?? null,
+    [sessions, selectedSessionId],
   );
-  const isTtsDetailOpen = selectedDetailSession?.provider_instance_id === "tts";
+  const isTtsSessionSelected = selectedSession?.provider_instance_id === "tts";
 
   const availableSources = useMemo(() => {
     const set = new Set<string>();
@@ -360,6 +360,7 @@ export function App() {
         (l.actor_key?.toLowerCase().includes(q) ?? false) ||
         l.source_id.toLowerCase().includes(q) ||
         (l.prompt_preview?.toLowerCase().includes(q) ?? false) ||
+        (l.full_prompt?.toLowerCase().includes(q) ?? false) ||
         (l.error_message?.toLowerCase().includes(q) ?? false),
     );
   }, [logs, searchQuery]);
@@ -1057,61 +1058,80 @@ export function App() {
             </div>
           </aside>
 
-          {/* Right Pane: Messenger-style Execution Logs with Inline Details */}
+          {/* Right Pane: TTS Detail View (when a TTS session is selected) or Execution Logs */}
           <div className="flex flex-col overflow-hidden rounded-xl border border-zinc-200/90 bg-white shadow-xs lg:col-span-8">
-            <div className="flex items-center justify-between border-b border-zinc-200 bg-zinc-50/70 px-4 py-2.5">
-              <div className="flex items-center gap-2">
-                <Activity className="h-4 w-4 text-emerald-600" />
-                <h2 className="text-xs font-semibold uppercase tracking-wider text-zinc-700">
-                  Execution Logs ({filteredLogs.length})
-                </h2>
-              </div>
-              <span className="text-[11px] text-zinc-500">
-                Click any message to toggle full details
-              </span>
-            </div>
-
-            {/* Messenger-style log list */}
-            <div className="flex-1 space-y-2.5 overflow-y-auto bg-zinc-50/40 p-3.5">
-              {loading && filteredLogs.length === 0 ? (
-                <div className="p-8 text-center text-xs text-zinc-500">Loading logs...</div>
-              ) : filteredLogs.length === 0 ? (
-                <div className="p-10 text-center text-xs text-zinc-500">
-                  No matching logs yet. Requests hitting{" "}
-                  <code className="rounded bg-zinc-100 px-1 py-0.5 text-zinc-700">
-                    /v1/chat/completions
-                  </code>
-                  ,{" "}
-                  <code className="rounded bg-zinc-100 px-1 py-0.5 text-zinc-700">
-                    /v1/images/generations
-                  </code>
-                  ,{" "}
-                  <code className="rounded bg-zinc-100 px-1 py-0.5 text-zinc-700">
-                    /v1/audio/speech
-                  </code>
-                  , or{" "}
-                  <code className="rounded bg-zinc-100 px-1 py-0.5 text-zinc-700">Playground</code>{" "}
-                  stream here automatically.
+            {isTtsSessionSelected && selectedSessionId ? (
+              <TtsSessionDetailPanel
+                sessionId={selectedSessionId}
+                onClearSelection={() => setSelectedSessionId(null)}
+                onDeleted={(sid) => {
+                  setSessions((prev) => prev.filter((s) => s.session_id !== sid));
+                  if (selectedSessionId === sid) {
+                    setSelectedSessionId(null);
+                    setSelectedLogId(null);
+                  }
+                  void refreshData();
+                }}
+              />
+            ) : (
+              <>
+                <div className="flex items-center justify-between border-b border-zinc-200 bg-zinc-50/70 px-4 py-2.5">
+                  <div className="flex items-center gap-2">
+                    <Activity className="h-4 w-4 text-emerald-600" />
+                    <h2 className="text-xs font-semibold uppercase tracking-wider text-zinc-700">
+                      Execution Logs ({filteredLogs.length})
+                    </h2>
+                  </div>
+                  <span className="text-[11px] text-zinc-500">
+                    Click any message to toggle full details
+                  </span>
                 </div>
-              ) : (
-                filteredLogs.map((log) => (
-                  <ExecutionLogCard
-                    key={log.id}
-                    log={log}
-                    isExpanded={selectedLogId === log.id}
-                    isFresh={Boolean(freshLogIds[log.id])}
-                    showSessionContext={!selectedSessionId}
-                    onToggleExpand={() =>
-                      setSelectedLogId((prev) => (prev === log.id ? null : log.id))
-                    }
-                    onSelectSession={(sid) => {
-                      setSelectedSessionId(sid);
-                      setSelectedLogId(null);
-                    }}
-                  />
-                ))
-              )}
-            </div>
+
+                {/* Messenger-style log list */}
+                <div className="flex-1 space-y-2.5 overflow-y-auto bg-zinc-50/40 p-3.5">
+                  {loading && filteredLogs.length === 0 ? (
+                    <div className="p-8 text-center text-xs text-zinc-500">Loading logs...</div>
+                  ) : filteredLogs.length === 0 ? (
+                    <div className="p-10 text-center text-xs text-zinc-500">
+                      No matching logs yet. Requests hitting{" "}
+                      <code className="rounded bg-zinc-100 px-1 py-0.5 text-zinc-700">
+                        /v1/chat/completions
+                      </code>
+                      ,{" "}
+                      <code className="rounded bg-zinc-100 px-1 py-0.5 text-zinc-700">
+                        /v1/images/generations
+                      </code>
+                      ,{" "}
+                      <code className="rounded bg-zinc-100 px-1 py-0.5 text-zinc-700">
+                        /v1/audio/speech
+                      </code>
+                      , or{" "}
+                      <code className="rounded bg-zinc-100 px-1 py-0.5 text-zinc-700">
+                        Playground
+                      </code>{" "}
+                      stream here automatically.
+                    </div>
+                  ) : (
+                    filteredLogs.map((log) => (
+                      <ExecutionLogCard
+                        key={log.id}
+                        log={log}
+                        isExpanded={selectedLogId === log.id}
+                        isFresh={Boolean(freshLogIds[log.id])}
+                        showSessionContext={!selectedSessionId}
+                        onToggleExpand={() =>
+                          setSelectedLogId((prev) => (prev === log.id ? null : log.id))
+                        }
+                        onSelectSession={(sid) => {
+                          setSelectedSessionId(sid);
+                          setSelectedLogId(null);
+                        }}
+                      />
+                    ))
+                  )}
+                </div>
+              </>
+            )}
           </div>
         </section>
       </main>
@@ -1126,39 +1146,24 @@ export function App() {
         onSessionResolved={(sid) => setSelectedSessionId(sid)}
       />
 
-      {isTtsDetailOpen ? (
-        <TtsSessionDetailDrawer
-          sessionId={transcriptSessionId}
-          onClose={() => setTranscriptSessionId(null)}
-          onDeleted={(sid) => {
-            setSessions((prev) => prev.filter((s) => s.session_id !== sid));
-            if (selectedSessionId === sid) {
-              setSelectedSessionId(null);
-              setSelectedLogId(null);
-            }
-            void refreshData();
-          }}
-        />
-      ) : (
-        <SessionTranscriptDrawer
-          sessionId={transcriptSessionId}
-          onClose={() => setTranscriptSessionId(null)}
-          onOpenPlayground={(sid) => {
-            const matched = sessions.find((s) => s.session_id === sid);
-            setPlaygroundSessionPrefill(sid);
-            setPlaygroundProviderPrefill(matched?.provider_instance_id ?? "");
-            setPlaygroundOpen(true);
-          }}
-          onDeleted={(sid) => {
-            setSessions((prev) => prev.filter((s) => s.session_id !== sid));
-            if (selectedSessionId === sid) {
-              setSelectedSessionId(null);
-              setSelectedLogId(null);
-            }
-            void refreshData();
-          }}
-        />
-      )}
+      <SessionTranscriptDrawer
+        sessionId={transcriptSessionId}
+        onClose={() => setTranscriptSessionId(null)}
+        onOpenPlayground={(sid) => {
+          const matched = sessions.find((s) => s.session_id === sid);
+          setPlaygroundSessionPrefill(sid);
+          setPlaygroundProviderPrefill(matched?.provider_instance_id ?? "");
+          setPlaygroundOpen(true);
+        }}
+        onDeleted={(sid) => {
+          setSessions((prev) => prev.filter((s) => s.session_id !== sid));
+          if (selectedSessionId === sid) {
+            setSelectedSessionId(null);
+            setSelectedLogId(null);
+          }
+          void refreshData();
+        }}
+      />
     </div>
   );
 }

@@ -1040,15 +1040,23 @@ export class ConnectorDatabase {
       .prepare(
         `SELECT id, source_id, source_type, source_feature, actor_key, provider_instance_id,
                 session_id, provider_conversation_id, status, exit_code, duration_ms,
-                input_tokens, output_tokens, prompt_preview, error_message, stderr_tail, created_at
+                input_tokens, output_tokens, prompt_preview, error_message, stderr_tail, created_at,
+                (SELECT st.user_prompt
+                 FROM session_turns st
+                 WHERE request_logs.provider_instance_id = 'tts'
+                   AND st.session_id = request_logs.session_id
+                   AND st.request_id = request_logs.id
+                 LIMIT 1) AS full_prompt
          FROM request_logs
          ${where}
          ORDER BY created_at DESC, rowid DESC
          LIMIT ? OFFSET ?`,
       )
-      .all(...params);
+      .all(...params) as Array<RequestLogRow & { full_prompt: string | null }>;
 
-    return rows as unknown as RequestLogRow[];
+    return rows.map(({ full_prompt, ...rest }) =>
+      full_prompt !== null ? { ...rest, full_prompt } : rest,
+    );
   }
 
   querySessions(input: QuerySessionsInput): SessionSummary[] {

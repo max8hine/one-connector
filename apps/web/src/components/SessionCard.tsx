@@ -214,36 +214,34 @@ export function SessionCard({
               </button>
             )}
 
-            <button
-              type="button"
-              onClick={(e) => {
-                e.stopPropagation();
-                onViewTranscript();
-              }}
-              title={isTts ? "Open TTS request details and input text" : "Open full conversation transcript"}
-              className={`inline-flex items-center gap-1 rounded-md border bg-white/85 px-2 py-0.5 text-[11px] font-medium transition ${
-                isTts
-                  ? "border-violet-200/90 text-violet-700 hover:border-violet-300 hover:bg-violet-50"
-                  : "border-emerald-200/90 text-emerald-700 hover:border-emerald-300 hover:bg-emerald-50"
-              }`}
-            >
-              {isTts ? <Volume2 className="h-3 w-3" /> : <MessageSquareText className="h-3 w-3" />}
-              <span>{isTts ? "Details" : "Transcript"}</span>
-            </button>
-
             {!isTts && (
-              <button
-                type="button"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onResume();
-                }}
-                title="Resume this session in Playground"
-                className="inline-flex items-center gap-1 rounded-md border border-sky-200/90 bg-white/85 px-2 py-0.5 text-[11px] font-medium text-sky-700 transition hover:border-sky-300 hover:bg-sky-50"
-              >
-                <Terminal className="h-3 w-3" />
-                <span>Playground</span>
-              </button>
+              <>
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onViewTranscript();
+                  }}
+                  title="Open full conversation transcript"
+                  className="inline-flex items-center gap-1 rounded-md border border-emerald-200/90 bg-white/85 px-2 py-0.5 text-[11px] font-medium text-emerald-700 transition hover:border-emerald-300 hover:bg-emerald-50"
+                >
+                  <MessageSquareText className="h-3 w-3" />
+                  <span>Transcript</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onResume();
+                  }}
+                  title="Resume this session in Playground"
+                  className="inline-flex items-center gap-1 rounded-md border border-sky-200/90 bg-white/85 px-2 py-0.5 text-[11px] font-medium text-sky-700 transition hover:border-sky-300 hover:bg-sky-50"
+                >
+                  <Terminal className="h-3 w-3" />
+                  <span>Playground</span>
+                </button>
+              </>
             )}
           </div>
 

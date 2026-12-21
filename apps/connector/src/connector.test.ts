@@ -2962,6 +2962,8 @@ describe("Ollama Phonon TTS /v1/audio/speech integration", () => {
     expect(logs).toHaveLength(1);
     const ttsSessionId = logs[0]!.session_id;
     expect(ttsSessionId).toBeTruthy();
+    expect(logs[0]?.prompt_preview?.length).toBeLessThanOrEqual(160);
+    expect(logs[0]?.full_prompt).toBe(longInput);
 
     const adminSessions = fx.db.querySessions({ limit: 10, offset: 0 });
     expect(adminSessions).toHaveLength(1);
