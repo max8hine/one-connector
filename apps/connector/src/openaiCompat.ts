@@ -182,13 +182,14 @@ export function listOpenAIModels(
     }
   }
 
-  if (deps.registry.getInstance("tts") && !seen.has(TTS_MODEL)) {
-    seen.add(TTS_MODEL);
+  const ttsModel = deps.config.ollamaTtsModel?.trim() || TTS_MODEL;
+  if (deps.registry.getInstance("tts") && !seen.has(ttsModel)) {
+    seen.add(ttsModel);
     data.push({
-      id: TTS_MODEL,
+      id: ttsModel,
       object: "model",
       created,
-      owned_by: "google-gemini",
+      owned_by: "ollama",
     });
   }
 

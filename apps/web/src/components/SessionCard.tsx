@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Check, Copy, MessageSquareText, Shield, Terminal, Trash2 } from "lucide-react";
+import { Check, Copy, MessageSquareText, Shield, Terminal, Trash2, Volume2 } from "lucide-react";
 import type { SessionSummary } from "@one-connector/contracts";
 import { formatRelativeTime, formatTokens } from "../format";
 import { getStatusSurface } from "./statusStyles";
@@ -36,6 +36,8 @@ export function SessionCard({
   const [copiedField, setCopiedField] = useState<"session" | "thread" | null>(null);
   const surface = getStatusSurface(session.last_status);
   const isTunnel = session.source_type === "tunnel";
+  const isTts = session.provider_instance_id === "tts";
+  const ttsMeta = session.tts_meta;
   const hasTokens = session.total_input_tokens + session.total_output_tokens > 0;
 
   const handleCopy = (field: "session" | "thread", value: string) => (e: React.MouseEvent) => {
@@ -63,20 +65,30 @@ export function SessionCard({
       }`}
     >
       <div className="flex items-start gap-2.5">
-        {/* Card Icon (Tunnel vs Local source) */}
+        {/* Card Icon (TTS vs Tunnel vs Local source) */}
         <div
           title={
-            isTunnel
-              ? "Source type: Cloudflare Tunnel (external client app)"
-              : "Source type: Local (Playground or localhost client)"
+            isTts
+              ? `TTS request (${isTunnel ? "Cloudflare Tunnel" : "Local"})`
+              : isTunnel
+                ? "Source type: Cloudflare Tunnel (external client app)"
+                : "Source type: Local (Playground or localhost client)"
           }
           className={`mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border ${
-            isTunnel
-              ? "border-sky-200/90 bg-sky-100/75 text-sky-700"
-              : "border-zinc-200 bg-white/80 text-zinc-600"
+            isTts
+              ? "border-violet-200/90 bg-violet-100/75 text-violet-700"
+              : isTunnel
+                ? "border-sky-200/90 bg-sky-100/75 text-sky-700"
+                : "border-zinc-200 bg-white/80 text-zinc-600"
           }`}
         >
-          {isTunnel ? <Shield className="h-4 w-4" /> : <Terminal className="h-4 w-4" />}
+          {isTts ? (
+            <Volume2 className="h-4 w-4" />
+          ) : isTunnel ? (
+            <Shield className="h-4 w-4" />
+          ) : (
+            <Terminal className="h-4 w-4" />
+          )}
         </div>
 
         {/* Title & Metadata */}
@@ -100,11 +112,30 @@ export function SessionCard({
 
               <div className="mt-0.5 flex flex-wrap items-center gap-1.5 font-mono text-[11px]">
                 <span
-                  title={`Provider: ${session.provider_instance_id} — AI CLI backend executing requests`}
-                  className="text-zinc-500"
+                  title={
+                    isTts
+                      ? "Provider: tts — stateless speech synthesis request"
+                      : `Provider: ${session.provider_instance_id} — AI CLI backend executing requests`
+                  }
+                  className={isTts ? "font-medium text-violet-700" : "text-zinc-500"}
                 >
                   {session.provider_instance_id}
                 </span>
+                {isTts && ttsMeta?.voice && (
+                  <span className="rounded border border-violet-200/80 bg-white/80 px-1.5 py-0.2 text-[10px] text-violet-700">
+                    {ttsMeta.voice}
+                  </span>
+                )}
+                {isTts && (
+                  <span className="inline-flex items-center gap-0.5 text-[10px] text-zinc-500">
+                    {isTunnel ? (
+                      <Shield className="h-2.5 w-2.5 text-sky-600" />
+                    ) : (
+                      <Terminal className="h-2.5 w-2.5 text-zinc-400" />
+                    )}
+                    {isTunnel ? "tunnel" : "local"}
+                  </span>
+                )}
               </div>
             </div>
 
@@ -189,32 +220,46 @@ export function SessionCard({
                 e.stopPropagation();
                 onViewTranscript();
               }}
-              title="Open full conversation transcript"
-              className="inline-flex items-center gap-1 rounded-md border border-emerald-200/90 bg-white/85 px-2 py-0.5 text-[11px] font-medium text-emerald-700 transition hover:border-emerald-300 hover:bg-emerald-50"
+              title={isTts ? "Open TTS request details and input text" : "Open full conversation transcript"}
+              className={`inline-flex items-center gap-1 rounded-md border bg-white/85 px-2 py-0.5 text-[11px] font-medium transition ${
+                isTts
+                  ? "border-violet-200/90 text-violet-700 hover:border-violet-300 hover:bg-violet-50"
+                  : "border-emerald-200/90 text-emerald-700 hover:border-emerald-300 hover:bg-emerald-50"
+              }`}
             >
-              <MessageSquareText className="h-3 w-3" />
-              <span>Transcript</span>
+              {isTts ? <Volume2 className="h-3 w-3" /> : <MessageSquareText className="h-3 w-3" />}
+              <span>{isTts ? "Details" : "Transcript"}</span>
             </button>
 
-            <button
-              type="button"
-              onClick={(e) => {
-                e.stopPropagation();
-                onResume();
-              }}
-              title="Resume this session in Playground"
-              className="inline-flex items-center gap-1 rounded-md border border-sky-200/90 bg-white/85 px-2 py-0.5 text-[11px] font-medium text-sky-700 transition hover:border-sky-300 hover:bg-sky-50"
-            >
-              <Terminal className="h-3 w-3" />
-              <span>Playground</span>
-            </button>
+            {!isTts && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onResume();
+                }}
+                title="Resume this session in Playground"
+                className="inline-flex items-center gap-1 rounded-md border border-sky-200/90 bg-white/85 px-2 py-0.5 text-[11px] font-medium text-sky-700 transition hover:border-sky-300 hover:bg-sky-50"
+              >
+                <Terminal className="h-3 w-3" />
+                <span>Playground</span>
+              </button>
+            )}
           </div>
 
           <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 border-t border-black/5 pt-2 text-[11px] text-zinc-600">
             <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono tabular-nums">
-              <span>
-                {session.request_count} {session.request_count === 1 ? "turn" : "turns"}
-              </span>
+              {isTts ? (
+                <span>
+                  {ttsMeta?.inputChars !== undefined
+                    ? `${ttsMeta.inputChars.toLocaleString()} chars`
+                    : "speech"}
+                </span>
+              ) : (
+                <span>
+                  {session.request_count} {session.request_count === 1 ? "turn" : "turns"}
+                </span>
+              )}
               {hasTokens && (
                 <span
                   title={`Input tokens (prompt/context): ${session.total_input_tokens.toLocaleString()} · Output tokens (model reply): ${session.total_output_tokens.toLocaleString()}`}

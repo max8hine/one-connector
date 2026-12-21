@@ -4,7 +4,7 @@ import { serve } from "@hono/node-server";
 import { antigravityProviderDriver } from "@one-connector/provider-antigravity";
 import { claudeCodeProviderDriver } from "@one-connector/provider-claude-code";
 import { ProviderRegistry, mockProviderDriver } from "@one-connector/provider-core";
-import { geminiTtsProviderDriver } from "@one-connector/provider-tts";
+import { ollamaTtsProviderDriver } from "@one-connector/provider-tts";
 import { createAdminApp } from "./adminServer.ts";
 import { AlertService } from "./alerting.ts";
 import { AuthService } from "./auth.ts";
@@ -71,13 +71,14 @@ async function main() {
   }
 
   if (config.enableTtsProvider) {
-    registry.registerDriver(geminiTtsProviderDriver);
+    registry.registerDriver(ollamaTtsProviderDriver);
     registry.registerInstance({
       instanceId: "tts",
       driverKind: "tts",
       timeoutMs: config.ttsTimeoutMs ?? 30_000,
       config: {
-        apiKey: config.geminiApiKey,
+        baseUrl: config.ollamaBaseUrl,
+        model: config.ollamaTtsModel,
         defaultVoice: config.ttsDefaultVoice,
         voiceAliases: config.ttsVoiceAliasMap,
       },

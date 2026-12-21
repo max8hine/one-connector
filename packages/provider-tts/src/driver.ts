@@ -1,13 +1,11 @@
-import { GoogleGenAI, type Interactions } from "@google/genai";
 import {
-  GeminiTtsVoiceSchema,
+  TTS_DEFAULT_MODEL,
+  TTS_DEFAULT_OLLAMA_BASE_URL,
   TTS_DEFAULT_VOICE,
-  TTS_MODEL,
-  TTS_UPSTREAM_MIME_TYPE,
+  TtsVoiceSchema,
   type ProviderCapabilities,
   type ProviderStatusSnapshot,
   type TtsErrorCode,
-  type Usage,
 } from "@one-connector/contracts";
 import type {
   ProviderDriver,
@@ -18,16 +16,17 @@ import type {
 } from "@one-connector/provider-core";
 import { z } from "zod";
 
-export const GeminiTtsDriverConfigSchema = z.object({
-  apiKey: z.string().trim().min(1).optional(),
-  defaultVoice: GeminiTtsVoiceSchema.default(TTS_DEFAULT_VOICE),
-  voiceAliases: z.record(z.string(), GeminiTtsVoiceSchema).optional(),
-  apiVersion: z.string().trim().min(1).default("v1beta"),
+export const OllamaTtsDriverConfigSchema = z.object({
+  baseUrl: z.string().trim().url().default(TTS_DEFAULT_OLLAMA_BASE_URL),
+  model: z.string().trim().min(1).default(TTS_DEFAULT_MODEL),
+  defaultVoice: TtsVoiceSchema.default(TTS_DEFAULT_VOICE),
+  voiceAliases: z.record(z.string(), TtsVoiceSchema).optional(),
+  healthCheckTimeoutMs: z.number().int().positive().default(2_000),
 });
 
-export type GeminiTtsDriverConfig = z.infer<typeof GeminiTtsDriverConfigSchema>;
+export type OllamaTtsDriverConfig = z.infer<typeof OllamaTtsDriverConfigSchema>;
 
-const GEMINI_TTS_CAPABILITIES: ProviderCapabilities = {
+const OLLAMA_TTS_CAPABILITIES: ProviderCapabilities = {
   streaming: false,
   sessionResume: false,
   systemPromptFlag: false,
@@ -35,216 +34,195 @@ const GEMINI_TTS_CAPABILITIES: ProviderCapabilities = {
   tts: true,
 };
 
-export type GeminiTtsCreateParams =
-  Interactions.InteractionCreateParams.CreateModelInteractionParamsStreaming;
-
-export interface GeminiTtsRequestOptions {
-  readonly signal?: AbortSignal;
-  readonly timeout_ms?: number;
+export interface OllamaTtsRequestPayload {
+  readonly model: string;
+  readonly input: string;
+  readonly voice: string;
 }
 
-export interface GeminiTtsClient {
-  readonly interactions: {
-    create(
-      params: GeminiTtsCreateParams,
-      options?: GeminiTtsRequestOptions,
-    ): Promise<AsyncIterable<Interactions.InteractionSSEEvent>>;
-  };
-}
+export type OllamaFetch = typeof fetch;
 
-export type GeminiTtsClientFactory = (config: GeminiTtsDriverConfig) => GeminiTtsClient;
-
-export const TTS_DEFAULT_SAMPLE_RATE = 24_000;
-export const TTS_DEFAULT_CHANNELS = 1;
-const TTS_BITS_PER_SAMPLE = 16;
-const WAV_HEADER_BYTES = 44;
-const WAV_STREAMING_SIZE = 0xffffffff;
-
-/**
- * Builds a 44-byte RIFF/WAVE PCM header with streaming (`0xFFFFFFFF`) chunk
- * sizes so raw little-endian `audio/l16` deltas from Gemini can be streamed
- * downstream as a single continuous `audio/wav` stream without embedded C2PA
- * metadata chunks.
- */
-export function createStreamingWavHeader(options?: {
-  readonly sampleRate?: number;
-  readonly channels?: number;
-}): Uint8Array {
-  const sampleRate =
-    options?.sampleRate && options.sampleRate > 0 ? options.sampleRate : TTS_DEFAULT_SAMPLE_RATE;
-  const channels =
-    options?.channels && options.channels > 0 ? options.channels : TTS_DEFAULT_CHANNELS;
-  const bytesPerSample = TTS_BITS_PER_SAMPLE / 8;
-  const blockAlign = channels * bytesPerSample;
-  const byteRate = sampleRate * blockAlign;
-
-  const buffer = Buffer.alloc(WAV_HEADER_BYTES);
-  buffer.write("RIFF", 0, "ascii");
-  buffer.writeUInt32LE(WAV_STREAMING_SIZE, 4);
-  buffer.write("WAVE", 8, "ascii");
-  buffer.write("fmt ", 12, "ascii");
-  buffer.writeUInt32LE(16, 16);
-  buffer.writeUInt16LE(1, 20);
-  buffer.writeUInt16LE(channels, 22);
-  buffer.writeUInt32LE(sampleRate, 24);
-  buffer.writeUInt32LE(byteRate, 28);
-  buffer.writeUInt16LE(blockAlign, 32);
-  buffer.writeUInt16LE(TTS_BITS_PER_SAMPLE, 34);
-  buffer.write("data", 36, "ascii");
-  buffer.writeUInt32LE(WAV_STREAMING_SIZE, 40);
-  return Uint8Array.from(buffer);
-}
-
-export function buildGeminiTtsRequest(input: ProviderTtsInput): GeminiTtsCreateParams {
-  const style = input.style?.trim();
+export function buildOllamaTtsRequest(
+  model: string,
+  input: Pick<ProviderTtsInput, "text" | "voice">,
+): OllamaTtsRequestPayload {
   return {
-    model: TTS_MODEL,
-    store: false,
-    stream: true,
-    input: [
-      {
-        type: "user_input",
-        content: [
-          {
-            type: "text",
-            text: input.text,
-            ...(style
-              ? {
-                  annotations: [
-                    {
-                      type: "speech_metadata" as const,
-                      style,
-                    },
-                  ],
-                }
-              : {}),
-          },
-        ],
-      },
-    ],
-    response_format: {
-      type: "audio",
-      mime_type: TTS_UPSTREAM_MIME_TYPE,
-    },
-    generation_config: {
-      speech_config: [{ voice: input.voice }],
-    },
+    model,
+    input: input.text,
+    voice: input.voice,
   };
 }
 
-function sanitizeErrorMessage(message: string, apiKey: string | undefined): string {
-  const trimmed = message.trim() || "Gemini TTS request failed";
-  if (!apiKey) return trimmed;
-  return trimmed.split(apiKey).join("[REDACTED]");
+function normalizeBaseUrl(baseUrl: string): string {
+  return baseUrl.replace(/\/+$/, "");
 }
 
-function extractUsage(raw: Interactions.Usage | undefined): Usage | undefined {
-  if (!raw) return undefined;
-  const inputTokens =
-    typeof raw.total_input_tokens === "number" ? raw.total_input_tokens : undefined;
-  const outputTokens =
-    typeof raw.total_output_tokens === "number" ? raw.total_output_tokens : undefined;
-  if (inputTokens === undefined && outputTokens === undefined) return undefined;
-  return { inputTokens, outputTokens };
+function modelMatchesTag(installedName: string, configuredModel: string): boolean {
+  const installed = installedName.trim().toLowerCase();
+  const target = configuredModel.trim().toLowerCase();
+  if (installed === target) return true;
+  if (!target.includes(":") && installed === `${target}:latest`) return true;
+  return false;
 }
 
-function classifyUpstreamError(
+async function readErrorMessage(response: Response): Promise<string> {
+  try {
+    const text = (await response.text()).trim();
+    if (!text) return `Ollama TTS returned HTTP ${response.status}`;
+    try {
+      const parsed = JSON.parse(text) as { error?: { message?: unknown } | string };
+      if (typeof parsed.error === "string" && parsed.error.trim().length > 0) {
+        return parsed.error.trim();
+      }
+      if (
+        typeof parsed.error === "object" &&
+        parsed.error !== null &&
+        typeof parsed.error.message === "string" &&
+        parsed.error.message.trim().length > 0
+      ) {
+        return parsed.error.message.trim();
+      }
+    } catch {
+      // Fall through to raw text body.
+    }
+    return text.slice(0, 300);
+  } catch {
+    return `Ollama TTS returned HTTP ${response.status}`;
+  }
+}
+
+function mapHttpStatusToErrorCode(status: number): TtsErrorCode {
+  if (status === 400 || status === 422) return "UNSUPPORTED";
+  if (status === 404 || status === 503) return "UNAVAILABLE";
+  if (status === 408 || status === 504) return "TIMEOUT";
+  if (status === 429) return "RATE_LIMITED";
+  return "PROVIDER_ERROR";
+}
+
+function classifyFetchError(
   error: unknown,
   signal: AbortSignal,
-  apiKey: string | undefined,
 ): { readonly code: TtsErrorCode; readonly message: string } {
   if (signal.aborted) {
     return { code: "CANCELLED", message: "Speech synthesis cancelled" };
   }
 
   const name = error instanceof Error ? error.name : "";
-  const rawMessage = error instanceof Error ? error.message : String(error);
-  const message = sanitizeErrorMessage(rawMessage, apiKey);
-  const status =
-    typeof error === "object" && error !== null && "status" in error
-      ? (error as { status?: unknown }).status
-      : undefined;
-  const statusCode =
-    typeof status === "number"
-      ? status
-      : typeof error === "object" && error !== null && "statusCode" in error
-        ? (error as { statusCode?: unknown }).statusCode
-        : undefined;
+  const message =
+    (error instanceof Error ? error.message : String(error)).trim() || "Ollama TTS request failed";
+  const causeCode =
+    error instanceof Error &&
+    typeof error.cause === "object" &&
+    error.cause !== null &&
+    "code" in error.cause
+      ? String((error.cause as { code?: unknown }).code ?? "")
+      : "";
 
   if (name === "AbortError") {
     return { code: "CANCELLED", message: "Speech synthesis cancelled" };
   }
 
-  if (name === "RequestTimeoutError" || /\btimed?\s*out\b/i.test(message)) {
+  if (name === "TimeoutError" || /\btimed?\s*out\b/i.test(message)) {
     return { code: "TIMEOUT", message };
   }
 
   if (
-    statusCode === 429 ||
-    /\b429\b|RESOURCE_EXHAUSTED|rate[_\s-]?limit|quota\s+exceeded/i.test(message)
+    causeCode === "ECONNREFUSED" ||
+    causeCode === "EHOSTUNREACH" ||
+    causeCode === "ENOTFOUND" ||
+    /ECONNREFUSED|fetch failed/i.test(message)
   ) {
-    return { code: "RATE_LIMITED", message };
+    return {
+      code: "UNAVAILABLE",
+      message: `Unable to reach local Ollama API: ${message}`,
+    };
   }
 
   return { code: "PROVIDER_ERROR", message };
 }
 
-function classifyEventError(
-  code: string | undefined,
-  message: string | undefined,
-  apiKey: string | undefined,
-): { readonly code: TtsErrorCode; readonly message: string } {
-  const combined = `${code ?? ""} ${message ?? ""}`;
-  const cleanMessage = sanitizeErrorMessage(message ?? code ?? "Gemini TTS stream error", apiKey);
-  if (/\b429\b|RESOURCE_EXHAUSTED|rate[_\s-]?limit|quota\s+exceeded/i.test(combined)) {
-    return { code: "RATE_LIMITED", message: cleanMessage };
-  }
-  if (/timeout|DEADLINE_EXCEEDED/i.test(combined)) {
-    return { code: "TIMEOUT", message: cleanMessage };
-  }
-  if (/cancel/i.test(combined)) {
-    return { code: "CANCELLED", message: cleanMessage };
-  }
-  return { code: "PROVIDER_ERROR", message: cleanMessage };
-}
-
-function defaultClientFactory(config: GeminiTtsDriverConfig): GeminiTtsClient {
-  return new GoogleGenAI({
-    apiKey: config.apiKey,
-    httpOptions: { apiVersion: config.apiVersion },
-  }) as unknown as GeminiTtsClient;
-}
-
-class GeminiTtsProviderInstance implements ProviderInstance {
+class OllamaTtsProviderInstance implements ProviderInstance {
   readonly instanceId: string;
   readonly driverKind = "tts" as const;
-  readonly capabilities: ProviderCapabilities = GEMINI_TTS_CAPABILITIES;
-  readonly #config: GeminiTtsDriverConfig;
-  readonly #clientFactory: GeminiTtsClientFactory;
+  readonly capabilities: ProviderCapabilities = OLLAMA_TTS_CAPABILITIES;
+  readonly #config: OllamaTtsDriverConfig;
+  readonly #fetchImpl: OllamaFetch;
 
   constructor(
-    input: ProviderDriverCreateInput<GeminiTtsDriverConfig>,
-    clientFactory: GeminiTtsClientFactory,
+    input: ProviderDriverCreateInput<OllamaTtsDriverConfig>,
+    fetchImpl: OllamaFetch,
   ) {
     this.instanceId = input.instanceId;
     this.#config = input.config;
-    this.#clientFactory = clientFactory;
+    this.#fetchImpl = fetchImpl;
   }
 
   async passiveCheck(): Promise<ProviderStatusSnapshot> {
-    const hasKey = Boolean(this.#config.apiKey && this.#config.apiKey.trim().length > 0);
-    return {
-      instanceId: this.instanceId,
-      driverKind: this.driverKind,
-      status: hasKey ? "ready" : "unavailable",
-      capabilities: this.capabilities,
-      checkedAt: new Date().toISOString(),
-      detail: hasKey ? "GEMINI_API_KEY configured" : "GEMINI_API_KEY is not set",
-    };
+    const baseUrl = normalizeBaseUrl(this.#config.baseUrl);
+    const model = this.#config.model;
+    const checkedAt = new Date().toISOString();
+
+    try {
+      const response = await this.#fetchImpl(`${baseUrl}/api/tags`, {
+        method: "GET",
+        signal: AbortSignal.timeout(this.#config.healthCheckTimeoutMs),
+      });
+
+      if (!response.ok) {
+        return {
+          instanceId: this.instanceId,
+          driverKind: this.driverKind,
+          status: "unavailable",
+          capabilities: this.capabilities,
+          checkedAt,
+          detail: `Ollama /api/tags returned HTTP ${response.status}`,
+        };
+      }
+
+      const payload = (await response.json()) as {
+        models?: Array<{ name?: string; model?: string }>;
+      };
+      const models = Array.isArray(payload.models) ? payload.models : [];
+      const found = models.some(
+        (entry) =>
+          (typeof entry.name === "string" && modelMatchesTag(entry.name, model)) ||
+          (typeof entry.model === "string" && modelMatchesTag(entry.model, model)),
+      );
+
+      if (!found) {
+        return {
+          instanceId: this.instanceId,
+          driverKind: this.driverKind,
+          status: "unavailable",
+          capabilities: this.capabilities,
+          checkedAt,
+          detail: `Ollama model "${model}" is not installed (run: ollama pull ${model})`,
+        };
+      }
+
+      return {
+        instanceId: this.instanceId,
+        driverKind: this.driverKind,
+        status: "ready",
+        capabilities: this.capabilities,
+        checkedAt,
+        detail: `Ollama ready (${model})`,
+      };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      return {
+        instanceId: this.instanceId,
+        driverKind: this.driverKind,
+        status: "unavailable",
+        capabilities: this.capabilities,
+        checkedAt,
+        detail: `Ollama unreachable at ${baseUrl}: ${message}`,
+      };
+    }
   }
 
   async activeProbe(_profileDir: string): Promise<ProviderStatusSnapshot> {
-    // Avoid billable speech synthesis during health probes.
+    // Verify Ollama daemon and model availability without synthesizing audio.
     return this.passiveCheck();
   }
 
@@ -261,16 +239,6 @@ class GeminiTtsProviderInstance implements ProviderInstance {
   }
 
   async *streamSpeech(input: ProviderTtsInput): AsyncIterable<ProviderTtsEvent> {
-    const apiKey = this.#config.apiKey?.trim();
-    if (!apiKey) {
-      yield {
-        type: "error",
-        code: "UNAVAILABLE",
-        message: "GEMINI_API_KEY is not set",
-      };
-      return;
-    }
-
     if (input.signal.aborted) {
       yield {
         type: "error",
@@ -280,20 +248,52 @@ class GeminiTtsProviderInstance implements ProviderInstance {
       return;
     }
 
-    const request = buildGeminiTtsRequest(input);
-    let usage: Usage | undefined;
-    let headerEmitted = false;
-    let pendingPcm = Buffer.alloc(0);
-    let frameBytes = TTS_DEFAULT_CHANNELS * (TTS_BITS_PER_SAMPLE / 8);
+    const baseUrl = normalizeBaseUrl(this.#config.baseUrl);
+    const requestPayload = buildOllamaTtsRequest(this.#config.model, input);
 
+    let response: Response;
     try {
-      const client = this.#clientFactory({ ...this.#config, apiKey });
-      const stream = await client.interactions.create(request, {
+      response = await this.#fetchImpl(`${baseUrl}/v1/audio/speech`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify(requestPayload),
         signal: input.signal,
-        timeout_ms: input.timeoutMs,
       });
+    } catch (error) {
+      const classified = classifyFetchError(error, input.signal);
+      yield {
+        type: "error",
+        code: classified.code,
+        message: classified.message,
+      };
+      return;
+    }
 
-      for await (const event of stream) {
+    if (!response.ok) {
+      const message = await readErrorMessage(response);
+      yield {
+        type: "error",
+        code: mapHttpStatusToErrorCode(response.status),
+        message,
+      };
+      return;
+    }
+
+    if (!response.body) {
+      yield {
+        type: "error",
+        code: "PROVIDER_ERROR",
+        message: "Ollama TTS response body was empty",
+      };
+      return;
+    }
+
+    const reader = response.body.getReader();
+    let streamCompleted = false;
+    try {
+      while (true) {
         if (input.signal.aborted) {
           yield {
             type: "error",
@@ -303,111 +303,52 @@ class GeminiTtsProviderInstance implements ProviderInstance {
           return;
         }
 
-        if (event.event_type === "step.delta") {
-          const delta = event.delta;
-          if (delta.type === "audio" && typeof delta.data === "string" && delta.data.length > 0) {
-            const rawChunk = Buffer.from(delta.data, "base64");
-            const combined =
-              pendingPcm.length > 0 ? Buffer.concat([pendingPcm, rawChunk]) : rawChunk;
-
-            if (!headerEmitted) {
-              const sampleRate =
-                typeof delta.sample_rate === "number" && delta.sample_rate > 0
-                  ? delta.sample_rate
-                  : TTS_DEFAULT_SAMPLE_RATE;
-              const channels =
-                typeof delta.channels === "number" && delta.channels > 0
-                  ? delta.channels
-                  : TTS_DEFAULT_CHANNELS;
-              frameBytes = channels * (TTS_BITS_PER_SAMPLE / 8);
-              const alignedLength = combined.length - (combined.length % frameBytes);
-              if (alignedLength === 0) {
-                pendingPcm = Buffer.from(combined);
-                continue;
-              }
-              const header = createStreamingWavHeader({ sampleRate, channels });
-              const pcmSlice = combined.subarray(0, alignedLength);
-              pendingPcm = Buffer.from(combined.subarray(alignedLength));
-              headerEmitted = true;
-              yield {
-                type: "audio",
-                chunk: Uint8Array.from(Buffer.concat([header, pcmSlice])),
-              };
-            } else {
-              const alignedLength = combined.length - (combined.length % frameBytes);
-              if (alignedLength === 0) {
-                pendingPcm = Buffer.from(combined);
-                continue;
-              }
-              const pcmSlice = combined.subarray(0, alignedLength);
-              pendingPcm = Buffer.from(combined.subarray(alignedLength));
-              yield {
-                type: "audio",
-                chunk: Uint8Array.from(pcmSlice),
-              };
-            }
-          }
-          continue;
+        const { done, value } = await reader.read();
+        if (done) {
+          streamCompleted = true;
+          break;
         }
 
-        if (event.event_type === "interaction.completed") {
-          const eventUsage = extractUsage(event.interaction.usage);
-          if (eventUsage) {
-            usage = eventUsage;
-          }
-          if (event.interaction.status === "failed") {
-            yield {
-              type: "error",
-              code: "PROVIDER_ERROR",
-              message: "Gemini TTS interaction failed",
-            };
-            return;
-          }
-          if (event.interaction.status === "cancelled") {
-            yield {
-              type: "error",
-              code: "CANCELLED",
-              message: "Gemini TTS interaction was cancelled",
-            };
-            return;
-          }
-          continue;
-        }
-
-        if (event.event_type === "error") {
-          const classified = classifyEventError(event.error?.code, event.error?.message, apiKey);
+        if (value && value.byteLength > 0) {
           yield {
-            type: "error",
-            code: classified.code,
-            message: classified.message,
+            type: "audio",
+            chunk: value,
           };
-          return;
         }
       }
 
-      yield { type: "done", usage };
+      yield { type: "done" };
     } catch (error) {
-      const classified = classifyUpstreamError(error, input.signal, apiKey);
+      const classified = classifyFetchError(error, input.signal);
       yield {
         type: "error",
         code: classified.code,
         message: classified.message,
       };
+    } finally {
+      if (!streamCompleted) {
+        try {
+          await reader.cancel();
+        } catch {
+          // Reader may already be closed/cancelled.
+        }
+      }
+      reader.releaseLock();
     }
   }
 }
 
-export function createGeminiTtsProviderDriver(options?: {
-  readonly clientFactory?: GeminiTtsClientFactory;
-}): ProviderDriver<GeminiTtsDriverConfig> {
-  const clientFactory = options?.clientFactory ?? defaultClientFactory;
+export function createOllamaTtsProviderDriver(options?: {
+  readonly fetchImpl?: OllamaFetch;
+}): ProviderDriver<OllamaTtsDriverConfig> {
+  const fetchImpl = options?.fetchImpl ?? globalThis.fetch;
   return {
     driverKind: "tts",
-    configSchema: GeminiTtsDriverConfigSchema,
-    defaultConfig: () => GeminiTtsDriverConfigSchema.parse({}),
-    create: (input) => new GeminiTtsProviderInstance(input, clientFactory),
+    configSchema: OllamaTtsDriverConfigSchema,
+    defaultConfig: () => OllamaTtsDriverConfigSchema.parse({}),
+    create: (input) => new OllamaTtsProviderInstance(input, fetchImpl),
   };
 }
 
-export const geminiTtsProviderDriver: ProviderDriver<GeminiTtsDriverConfig> =
-  createGeminiTtsProviderDriver();
+export const ollamaTtsProviderDriver: ProviderDriver<OllamaTtsDriverConfig> =
+  createOllamaTtsProviderDriver();

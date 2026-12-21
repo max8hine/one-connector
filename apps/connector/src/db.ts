@@ -1,8 +1,11 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import {
   FollowUpsSchema,
+  MAX_SESSION_TITLE_CHARS,
+  TtsSessionMetaSchema,
   type RequestLogRow,
   type RequestStatus,
   type SecurityEventKind,
@@ -18,6 +21,7 @@ import {
   type SummaryMetricsResponse,
   type TimeSeriesBucket,
   type TimeSeriesResponse,
+  type TtsSessionMeta,
 } from "@one-connector/contracts";
 
 export interface SessionRecord {
@@ -125,6 +129,38 @@ function parseStoredFollowUps(raw: string | null): string[] | undefined {
   } catch {
     return undefined;
   }
+}
+
+function parseStoredTtsMeta(raw: string | null): TtsSessionMeta | undefined {
+  if (!raw) return undefined;
+  try {
+    const parsed = TtsSessionMetaSchema.safeParse(JSON.parse(raw));
+    return parsed.success ? parsed.data : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const TTS_PREVIEW_REGEX = /^\[tts ([^\s:\]]+)(?::[^\s\]]+)? (\d+)c\]\s*([\s\S]*)$/;
+
+function parseLegacyTtsPreview(preview: string | null): {
+  voice: string | null;
+  inputChars: number;
+  text: string;
+} {
+  if (!preview) {
+    return { voice: null, inputChars: 0, text: "" };
+  }
+  const match = TTS_PREVIEW_REGEX.exec(preview);
+  if (!match) {
+    return { voice: null, inputChars: preview.length, text: preview };
+  }
+  return {
+    voice: match[1] ?? null,
+    inputChars: Number.parseInt(match[2] ?? "0", 10) || (match[3]?.length ?? 0),
+    text: match[3] ?? "",
+  };
 }
 
 function percentile(sorted: number[], p: number): number | null {
@@ -260,6 +296,9 @@ export class ConnectorDatabase {
     if (sessionColumns.some((col) => col.name === "profile_id")) {
       this.#db.exec("ALTER TABLE sessions DROP COLUMN profile_id;");
     }
+    if (!sessionColumns.some((col) => col.name === "tts_metadata")) {
+      this.#db.exec("ALTER TABLE sessions ADD COLUMN tts_metadata TEXT;");
+    }
 
     const turnColumns = this.#db.prepare("PRAGMA table_info(session_turns)").all() as Array<{
       name: string;
@@ -271,6 +310,76 @@ export class ConnectorDatabase {
     this.#db.exec(
       "CREATE INDEX IF NOT EXISTS idx_sessions_source_actor_updated ON sessions(source_id, actor_key, updated_at);",
     );
+
+    this.#backfillLegacyTtsSessions();
+  }
+
+  #backfillLegacyTtsSessions(): void {
+    const rows = this.#db
+      .prepare(
+        `SELECT id, source_id, actor_key, status, prompt_preview, created_at
+         FROM request_logs
+         WHERE provider_instance_id = 'tts' AND session_id IS NULL
+         ORDER BY rowid ASC`,
+      )
+      .all() as Array<{
+      id: string;
+      source_id: string;
+      actor_key: string | null;
+      status: RequestStatus;
+      prompt_preview: string | null;
+      created_at: string;
+    }>;
+
+    if (rows.length === 0) return;
+
+    this.#withTransaction(() => {
+      const insertSession = this.#db.prepare(
+        `INSERT OR IGNORE INTO sessions (
+           session_id, source_id, actor_key, provider_instance_id, provider_conversation_id,
+           title, tts_metadata, created_at, updated_at
+         ) VALUES (?, ?, ?, 'tts', NULL, ?, ?, ?, ?)`,
+      );
+      const insertTurn = this.#db.prepare(
+        `INSERT INTO session_turns (
+           id, session_id, request_id, user_prompt, assistant_response, status, created_at
+         ) VALUES (?, ?, ?, ?, NULL, ?, ?)`,
+      );
+      const updateLog = this.#db.prepare(`UPDATE request_logs SET session_id = ? WHERE id = ?`);
+
+      for (const row of rows) {
+        const sessionId = UUID_REGEX.test(row.id) ? row.id : crypto.randomUUID();
+        const parsed = parseLegacyTtsPreview(row.prompt_preview);
+        const title = parsed.text.replace(/\s+/g, " ").trim().slice(0, MAX_SESSION_TITLE_CHARS) || null;
+        const meta: TtsSessionMeta = {
+          voice: parsed.voice,
+          model: null,
+          format: null,
+          inputChars: parsed.inputChars,
+          audioBytes: null,
+          previewOnly: true,
+        };
+
+        insertSession.run(
+          sessionId,
+          row.source_id,
+          row.actor_key,
+          title,
+          JSON.stringify(meta),
+          row.created_at,
+          row.created_at,
+        );
+        insertTurn.run(
+          crypto.randomUUID(),
+          sessionId,
+          row.id,
+          parsed.text,
+          row.status,
+          row.created_at,
+        );
+        updateLog.run(sessionId, row.id);
+      }
+    });
   }
 
   #withTransaction<T>(fn: () => T): T {
@@ -381,6 +490,16 @@ export class ConnectorDatabase {
       .run(title, sessionId);
   }
 
+  updateSessionTtsMetadata(sessionId: string, meta: TtsSessionMeta): void {
+    this.#db
+      .prepare(
+        `UPDATE sessions
+         SET tts_metadata = ?, updated_at = datetime('now')
+         WHERE session_id = ?`,
+      )
+      .run(JSON.stringify(meta), sessionId);
+  }
+
   insertSessionTurn(input: InsertSessionTurnInput): void {
     this.#db
       .prepare(
@@ -433,7 +552,7 @@ export class ConnectorDatabase {
       .prepare(
         `SELECT session_id, provider_instance_id, provider_conversation_id
          FROM sessions
-         WHERE source_id = ? AND actor_key = ?
+         WHERE source_id = ? AND actor_key = ? AND provider_instance_id != 'tts'
          ORDER BY updated_at DESC, rowid DESC`,
       )
       .all(input.sourceId, input.actorKey) as Array<{
@@ -523,6 +642,12 @@ export class ConnectorDatabase {
            s.actor_key,
            s.provider_instance_id,
            s.title,
+           s.tts_metadata,
+           latest.source_type AS source_type,
+           latest.source_feature AS source_feature,
+           latest.duration_ms AS duration_ms,
+           latest.status AS last_status,
+           latest.error_message AS error_message,
            COALESCE(agg.request_count, 0) AS request_count,
            COALESCE(agg.total_input_tokens, 0) AS total_input_tokens,
            COALESCE(agg.total_output_tokens, 0) AS total_output_tokens,
@@ -534,11 +659,13 @@ export class ConnectorDatabase {
              session_id,
              COUNT(*) AS request_count,
              COALESCE(SUM(COALESCE(input_tokens, 0)), 0) AS total_input_tokens,
-             COALESCE(SUM(COALESCE(output_tokens, 0)), 0) AS total_output_tokens
+             COALESCE(SUM(COALESCE(output_tokens, 0)), 0) AS total_output_tokens,
+             MAX(rowid) AS latest_rowid
            FROM request_logs
            WHERE session_id = ?
            GROUP BY session_id
          ) agg ON agg.session_id = s.session_id
+         LEFT JOIN request_logs latest ON latest.rowid = agg.latest_rowid
          WHERE s.session_id = ?`,
       )
       .get(input.sessionId, input.sessionId) as
@@ -548,6 +675,12 @@ export class ConnectorDatabase {
           actor_key: string | null;
           provider_instance_id: string;
           title: string | null;
+          tts_metadata: string | null;
+          source_type: SourceType | null;
+          source_feature: string | null;
+          duration_ms: number | null;
+          last_status: RequestStatus | null;
+          error_message: string | null;
           request_count: number;
           total_input_tokens: number;
           total_output_tokens: number;
@@ -595,6 +728,8 @@ export class ConnectorDatabase {
       };
     });
 
+    const ttsMeta = parseStoredTtsMeta(row.tts_metadata);
+
     return {
       sessionId: row.session_id,
       provider: row.provider_instance_id,
@@ -605,6 +740,14 @@ export class ConnectorDatabase {
       totalOutputTokens: row.total_output_tokens,
       createdAt: row.created_at,
       updatedAt: row.updated_at,
+      sourceId: row.source_id,
+      sourceType: row.source_type,
+      sourceFeature: row.source_feature,
+      actorKey: row.actor_key,
+      durationMs: row.duration_ms,
+      lastStatus: row.last_status,
+      errorMessage: row.error_message,
+      ...(ttsMeta ? { tts: ttsMeta } : {}),
       turns,
     };
   }
@@ -640,7 +783,7 @@ export class ConnectorDatabase {
            GROUP BY session_id
          ) agg ON agg.session_id = s.session_id
          LEFT JOIN request_logs latest ON latest.rowid = agg.latest_rowid
-         WHERE s.source_id = ? AND s.actor_key = ?
+         WHERE s.source_id = ? AND s.actor_key = ? AND s.provider_instance_id != 'tts'
          ORDER BY s.updated_at DESC, s.rowid DESC
          LIMIT ? OFFSET ?`,
       )
@@ -934,6 +1077,7 @@ export class ConnectorDatabase {
            s.provider_instance_id,
            s.provider_conversation_id,
            s.title,
+           s.tts_metadata,
            COALESCE(agg.request_count, 0) AS request_count,
            COALESCE(agg.success_count, 0) AS success_count,
            COALESCE(agg.error_count, 0) AS error_count,
@@ -962,9 +1106,12 @@ export class ConnectorDatabase {
          ORDER BY s.updated_at DESC, s.rowid DESC
          LIMIT ? OFFSET ?`,
       )
-      .all(...params);
+      .all(...params) as Array<Omit<SessionSummary, "tts_meta"> & { tts_metadata: string | null }>;
 
-    return rows as unknown as SessionSummary[];
+    return rows.map(({ tts_metadata, ...rest }) => {
+      const ttsMeta = parseStoredTtsMeta(tts_metadata);
+      return ttsMeta ? { ...rest, tts_meta: ttsMeta } : rest;
+    });
   }
 
   querySummary(input: QuerySummaryInput): SummaryMetricsResponse {

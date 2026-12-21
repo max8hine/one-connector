@@ -1,52 +1,30 @@
 import { z } from "zod";
 
-export const TTS_MODEL = "gemini-3.8-flash-lite-tts";
+export const TTS_DEFAULT_MODEL = "phonon:40m-en";
+export const TTS_MODEL = TTS_DEFAULT_MODEL;
+export const TTS_DEFAULT_OLLAMA_BASE_URL = "http://127.0.0.1:11434";
 export const TTS_RESPONSE_FORMAT = "wav";
-export const TTS_UPSTREAM_MIME_TYPE = "audio/l16";
 export const TTS_CONTENT_TYPE = "audio/wav";
 export const TTS_STREAM_FORMAT = "audio";
-export const TTS_DEFAULT_VOICE = "Kore";
+export const TTS_DEFAULT_VOICE = "default";
 export const TTS_MAX_INPUT_CHARS = 4_096;
 export const TTS_HARD_MAX_INPUT_CHARS = 8_192;
-export const TTS_MAX_EMOTION_CHARS = 100;
-export const TTS_MAX_INSTRUCTIONS_CHARS = 500;
 export const TTS_MAX_VOICE_CHARS = 64;
 
-export const GEMINI_TTS_VOICES = [
-  "Zephyr",
-  "Puck",
-  "Charon",
-  "Kore",
-  "Fenrir",
-  "Leda",
-  "Orus",
-  "Aoede",
-  "Callirrhoe",
-  "Autonoe",
-  "Enceladus",
-  "Iapetus",
-  "Umbriel",
-  "Algieba",
-  "Despina",
-  "Erinome",
-  "Algenib",
-  "Rasalgethi",
-  "Laomedeia",
-  "Achernar",
-  "Alnilam",
-  "Schedar",
-  "Gacrux",
-  "Pulcherrima",
-  "Achird",
-  "Zubenelgenubi",
-  "Vindemiatrix",
-  "Sadachbia",
-  "Sadaltager",
-  "Sulafat",
-] as const;
+export const TTS_VOICES = ["default", "Zoey", "Easton", "Freya", "Hugh", "Hadley"] as const;
 
-export const GeminiTtsVoiceSchema = z.enum(GEMINI_TTS_VOICES);
-export type GeminiTtsVoice = z.infer<typeof GeminiTtsVoiceSchema>;
+export const TtsVoiceSchema = z.enum(TTS_VOICES);
+export type TtsVoice = z.infer<typeof TtsVoiceSchema>;
+
+export const TtsSessionMetaSchema = z.object({
+  voice: z.string().nullable(),
+  model: z.string().nullable().optional(),
+  format: z.string().nullable().optional(),
+  inputChars: z.number().int().nonnegative(),
+  audioBytes: z.number().int().nonnegative().nullable().optional(),
+  previewOnly: z.boolean().optional(),
+});
+export type TtsSessionMeta = z.infer<typeof TtsSessionMetaSchema>;
 
 export const TtsErrorCodeSchema = z.enum([
   "TIMEOUT",
@@ -62,9 +40,10 @@ export type TtsErrorCode = z.infer<typeof TtsErrorCodeSchema>;
 /**
  * OpenAI-compatible `POST /v1/audio/speech` payload schema.
  *
- * Hardcoded server parameters (`model`, `response_format`, `stream_format`,
- * `stream`, `speed`) are intentionally omitted so Zod strips and ignores any
- * client-supplied overrides without failing OpenAI SDK requests.
+ * Unsupported or server-hardcoded OpenAI fields (`model`, `response_format`,
+ * `stream_format`, `stream`, `speed`, `instructions`) are intentionally omitted
+ * so Zod strips and ignores any client-supplied overrides without failing
+ * OpenAI SDK requests.
  */
 export function createOpenAISpeechRequestSchema(maxInputChars = TTS_MAX_INPUT_CHARS) {
   return z.object({
@@ -78,19 +57,6 @@ export function createOpenAISpeechRequestSchema(maxInputChars = TTS_MAX_INPUT_CH
       .trim()
       .min(1, "voice must not be empty")
       .max(TTS_MAX_VOICE_CHARS, `voice must be at most ${TTS_MAX_VOICE_CHARS} characters`)
-      .optional(),
-    emotion: z
-      .string()
-      .trim()
-      .max(TTS_MAX_EMOTION_CHARS, `emotion must be at most ${TTS_MAX_EMOTION_CHARS} characters`)
-      .optional(),
-    instructions: z
-      .string()
-      .trim()
-      .max(
-        TTS_MAX_INSTRUCTIONS_CHARS,
-        `instructions must be at most ${TTS_MAX_INSTRUCTIONS_CHARS} characters`,
-      )
       .optional(),
   });
 }

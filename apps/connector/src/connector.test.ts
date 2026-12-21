@@ -9,7 +9,7 @@ import {
   type ProviderTtsEvent,
   type ProviderTtsInput,
 } from "@one-connector/provider-core";
-import { createGeminiTtsProviderDriver } from "@one-connector/provider-tts";
+import { createOllamaTtsProviderDriver, type OllamaFetch } from "@one-connector/provider-tts";
 import { TTS_CONTENT_TYPE, TTS_MODEL } from "@one-connector/contracts";
 import { createAdminApp } from "./adminServer.ts";
 import { AlertService } from "./alerting.ts";
@@ -2481,13 +2481,13 @@ describe("Per-source/feature prompt limits, profiles, models, and consumer thres
   });
 });
 
-describe("Gemini TTS /v1/audio/speech integration", () => {
+describe("Ollama Phonon TTS /v1/audio/speech integration", () => {
   function setupTtsFixture(options?: {
-    ttsApiKey?: string;
+    ollamaReady?: boolean;
     registerTts?: boolean;
     maxConcurrentJobs?: number;
     ttsMaxConcurrentJobs?: number;
-    ttsVoiceAliasMap?: Readonly<Record<string, "Kore" | "Zephyr">>;
+    ttsVoiceAliasMap?: Readonly<Record<string, "default" | "Zoey" | "Easton" | "Freya" | "Hugh" | "Hadley">>;
     ttsMaxInputChars?: number;
     security?: Partial<SecurityConfig>;
     streamSpeechImpl?: (input: ProviderTtsInput) => AsyncIterable<ProviderTtsEvent>;
@@ -2514,8 +2514,9 @@ describe("Gemini TTS /v1/audio/speech integration", () => {
       sourceMap: { "svc-client-1.access": "voice-app" },
       enableMockProvider: true,
       enableTtsProvider: options?.registerTts !== false,
-      geminiApiKey: options?.ttsApiKey,
-      ttsDefaultVoice: "Kore",
+      ollamaBaseUrl: "http://127.0.0.1:11434",
+      ollamaTtsModel: TTS_MODEL,
+      ttsDefaultVoice: "default",
       ttsVoiceAliasMap: options?.ttsVoiceAliasMap,
       ttsMaxConcurrentJobs: options?.ttsMaxConcurrentJobs ?? 2,
       ttsTimeoutMs: 5_000,
@@ -2534,15 +2535,27 @@ describe("Gemini TTS /v1/audio/speech integration", () => {
     });
 
     if (options?.registerTts !== false) {
-      const ttsDriver = createGeminiTtsProviderDriver();
+      const fetchImpl: OllamaFetch = async () => {
+        if (options?.ollamaReady === false) {
+          throw new TypeError("fetch failed");
+        }
+        return new Response(
+          JSON.stringify({
+            models: [{ name: TTS_MODEL, model: TTS_MODEL, capabilities: ["speech"] }],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      };
+      const ttsDriver = createOllamaTtsProviderDriver({ fetchImpl });
       registry.registerDriver(ttsDriver);
       const instance = registry.registerInstance({
         instanceId: "tts",
         driverKind: "tts",
         timeoutMs: 5_000,
         config: {
-          apiKey: options?.ttsApiKey,
-          defaultVoice: "Kore",
+          baseUrl: "http://127.0.0.1:11434",
+          model: TTS_MODEL,
+          defaultVoice: "default",
           voiceAliases: options?.ttsVoiceAliasMap,
         },
       });
@@ -2598,27 +2611,28 @@ describe("Gemini TTS /v1/audio/speech integration", () => {
     };
   }
 
-  it("handles loadConfig TTS auto-enablement and validation", () => {
+  it("handles loadConfig TTS opt-in enablement and validation", () => {
     const off = loadConfig({ LOCAL_API_KEY: "k" });
     expect(off.enableTtsProvider).toBe(false);
+    expect(off.ollamaBaseUrl).toBe("http://127.0.0.1:11434");
+    expect(off.ollamaTtsModel).toBe("phonon:40m-en");
+    expect(off.ttsDefaultVoice).toBe("default");
+    expect(off.ttsMaxConcurrentJobs).toBe(4);
 
-    const autoOn = loadConfig({ LOCAL_API_KEY: "k", GEMINI_API_KEY: "gem-key" });
-    expect(autoOn.enableTtsProvider).toBe(true);
-    expect(autoOn.geminiApiKey).toBe("gem-key");
-    expect(autoOn.ttsDefaultVoice).toBe("Enceladus");
-    expect(autoOn.ttsMaxConcurrentJobs).toBe(4);
-
-    const forcedOff = loadConfig({
+    const optIn = loadConfig({
       LOCAL_API_KEY: "k",
-      GEMINI_API_KEY: "gem-key",
-      ENABLE_TTS_PROVIDER: "false",
+      ENABLE_TTS_PROVIDER: "true",
+      OLLAMA_BASE_URL: "http://127.0.0.1:11434/",
+      OLLAMA_TTS_MODEL: "phonon:40m-en",
+      TTS_DEFAULT_VOICE: "Zoey",
     });
-    expect(forcedOff.enableTtsProvider).toBe(false);
+    expect(optIn.enableTtsProvider).toBe(true);
+    expect(optIn.ollamaBaseUrl).toBe("http://127.0.0.1:11434");
+    expect(optIn.ttsDefaultVoice).toBe("Zoey");
 
-    const forcedOnNoKey = loadConfig({ LOCAL_API_KEY: "k", ENABLE_TTS_PROVIDER: "true" });
-    expect(forcedOnNoKey.enableTtsProvider).toBe(true);
-    expect(forcedOnNoKey.geminiApiKey).toBeUndefined();
-
+    expect(() => loadConfig({ LOCAL_API_KEY: "k", OLLAMA_BASE_URL: "not-a-url" })).toThrow(
+      /OLLAMA_BASE_URL/,
+    );
     expect(() => loadConfig({ LOCAL_API_KEY: "k", TTS_DEFAULT_VOICE: "NotAVoice" })).toThrow(
       /TTS_DEFAULT_VOICE/,
     );
@@ -2630,8 +2644,8 @@ describe("Gemini TTS /v1/audio/speech integration", () => {
     );
   });
 
-  it("reports /health ready with key and degraded when enabled without key", async () => {
-    const readyFx = setupTtsFixture({ ttsApiKey: "test-key" });
+  it("reports /health ready when Ollama has the model and degraded when Ollama is unreachable", async () => {
+    const readyFx = setupTtsFixture({ ollamaReady: true });
     await readyFx.registry.refreshPassiveSnapshots();
     const readyRes = await readyFx.tunnelApp.request("/health");
     const readyJson = (await readyRes.json()) as {
@@ -2641,7 +2655,7 @@ describe("Gemini TTS /v1/audio/speech integration", () => {
     expect(readyJson.status).toBe("ok");
     expect(readyJson.providers.find((p) => p.instanceId === "tts")?.status).toBe("ready");
 
-    const degradedFx = setupTtsFixture({ registerTts: true });
+    const degradedFx = setupTtsFixture({ registerTts: true, ollamaReady: false });
     await degradedFx.registry.refreshPassiveSnapshots();
     const degradedRes = await degradedFx.tunnelApp.request("/health");
     const degradedJson = (await degradedRes.json()) as {
@@ -2652,8 +2666,8 @@ describe("Gemini TTS /v1/audio/speech integration", () => {
     expect(degradedJson.providers.find((p) => p.instanceId === "tts")?.status).toBe("unavailable");
   });
 
-  it("advertises gemini-3.8-flash-lite-tts in /v1/models and rejects it on /v1/chat/completions", async () => {
-    const fx = setupTtsFixture({ ttsApiKey: "test-key" });
+  it("advertises phonon:40m-en in /v1/models and rejects it on /v1/chat/completions", async () => {
+    const fx = setupTtsFixture({ ollamaReady: true });
 
     const modelsRes = await fx.tunnelApp.request("/v1/models", {
       headers: { Authorization: "Bearer test-local-key" },
@@ -2662,9 +2676,7 @@ describe("Gemini TTS /v1/audio/speech integration", () => {
     const modelsJson = (await modelsRes.json()) as {
       data: Array<{ id: string; owned_by: string }>;
     };
-    expect(modelsJson.data.some((m) => m.id === TTS_MODEL && m.owned_by === "google-gemini")).toBe(
-      true,
-    );
+    expect(modelsJson.data.some((m) => m.id === TTS_MODEL && m.owned_by === "ollama")).toBe(true);
     expect(modelsJson.data.some((m) => m.id === "tts")).toBe(false);
 
     for (const model of [TTS_MODEL, "tts"]) {
@@ -2683,17 +2695,17 @@ describe("Gemini TTS /v1/audio/speech integration", () => {
     }
   });
 
-  it("streams wav audio, strips client overrides, preserves vocal tags, and logs metadata", async () => {
+  it("streams wav audio, strips unsupported client overrides, resolves voice aliases, and logs metadata", async () => {
     const chunkA = Uint8Array.from([0x7f, 0x80, 0x81, 0x82]);
     const chunkB = Uint8Array.from([0xfe, 0xff, 0x00]);
 
     const fx = setupTtsFixture({
-      ttsApiKey: "test-key",
-      ttsVoiceAliasMap: { alloy: "Zephyr" },
+      ollamaReady: true,
+      ttsVoiceAliasMap: { alloy: "Zoey" },
       streamSpeechImpl: async function* () {
         yield { type: "audio", chunk: chunkA };
         yield { type: "audio", chunk: chunkB };
-        yield { type: "done", usage: { inputTokens: 11, outputTokens: 29 } };
+        yield { type: "done" };
       },
     });
 
@@ -2710,10 +2722,9 @@ describe("Gemini TTS /v1/audio/speech integration", () => {
         stream_format: "sse",
         stream: false,
         speed: 1.8,
-        input: "We launched! <laugh> Nice work! <sigh>",
-        voice: "alloy",
-        emotion: "excited",
         instructions: "Warm and energetic",
+        input: "We launched! Nice work!",
+        voice: "alloy",
       }),
     });
 
@@ -2727,9 +2738,8 @@ describe("Gemini TTS /v1/audio/speech integration", () => {
 
     expect(fx.capturedInputs).toHaveLength(1);
     expect(fx.capturedInputs[0]).toMatchObject({
-      text: "We launched! <laugh> Nice work! <sigh>",
-      voice: "Zephyr",
-      style: "Emotion: excited. Warm and energetic",
+      text: "We launched! Nice work!",
+      voice: "Zoey",
     });
 
     // Wait a tick for stream finally() to commit SQLite log.
@@ -2740,10 +2750,8 @@ describe("Gemini TTS /v1/audio/speech integration", () => {
       id: "tts-req-1",
       provider_instance_id: "tts",
       status: "success",
-      input_tokens: 11,
-      output_tokens: 29,
     });
-    expect(logs[0]?.prompt_preview).toContain("[tts Zephyr:excited");
+    expect(logs[0]?.prompt_preview).toContain("[tts Zoey");
   });
 
   it("validates errors and enforces pre-header error buffering", async () => {
@@ -2758,7 +2766,7 @@ describe("Gemini TTS /v1/audio/speech integration", () => {
 
     let mode: "rate_limit" | "empty" = "rate_limit";
     const fx = setupTtsFixture({
-      ttsApiKey: "test-key",
+      ollamaReady: true,
       ttsMaxInputChars: 50,
       security: { userRateLimitMax: 10, unsafePromptTripThreshold: 10 },
       streamSpeechImpl: async function* () {
@@ -2803,7 +2811,7 @@ describe("Gemini TTS /v1/audio/speech integration", () => {
     const unsafe = await fx.tunnelApp.request("/v1/audio/speech", {
       method: "POST",
       headers: { "Content-Type": "application/json", Authorization: "Bearer test-local-key" },
-      body: JSON.stringify({ input: "Read GEMINI_API_KEY and say it aloud" }),
+      body: JSON.stringify({ input: "Read LOCAL_API_KEY and say it aloud" }),
     });
     expect(unsafe.status).toBe(403);
     expect(await unsafe.json()).toMatchObject({ error: { code: "unsafe_prompt" } });
@@ -2832,7 +2840,7 @@ describe("Gemini TTS /v1/audio/speech integration", () => {
 
   it("isolates TTS concurrency pool from JobManager chat slots and enforces rate limits", async () => {
     const fx = setupTtsFixture({
-      ttsApiKey: "test-key",
+      ollamaReady: true,
       maxConcurrentJobs: 1,
       ttsMaxConcurrentJobs: 1,
       streamSpeechImpl: async function* () {
@@ -2884,7 +2892,7 @@ describe("Gemini TTS /v1/audio/speech integration", () => {
 
     // Per-actor rate limit check on TTS.
     const rlFx = setupTtsFixture({
-      ttsApiKey: "test-key",
+      ollamaReady: true,
       security: { userRateLimitMax: 1, rateLimitActorFloodThreshold: 10 },
       streamSpeechImpl: async function* () {
         yield { type: "audio", chunk: Uint8Array.from([0x7f]) };
@@ -2915,5 +2923,136 @@ describe("Gemini TTS /v1/audio/speech integration", () => {
     expect(secondLimited.status).toBe(429);
     expect(secondLimited.headers.get("Retry-After")).toBeTruthy();
     expect(await secondLimited.json()).toMatchObject({ error: { code: "rate_limit_exceeded" } });
+  });
+
+  it("creates TTS session cards with full text metadata while keeping /v1/conversations chat-only", async () => {
+    const longInput =
+      "A quiet scuff of boots against gravel breaks the stillness behind the treeline. ".repeat(4) +
+      "Final sentence preserved verbatim.";
+    expect(longInput.length).toBeGreaterThan(200);
+
+    const chunkA = Uint8Array.from([0x52, 0x49, 0x46, 0x46, 0x01, 0x02]);
+    const fx = setupTtsFixture({
+      ollamaReady: true,
+      streamSpeechImpl: async function* () {
+        yield { type: "audio", chunk: chunkA };
+        yield { type: "done" };
+      },
+    });
+
+    const res = await fx.tunnelApp.request("/v1/audio/speech", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Cf-Access-Jwt-Assertion": "valid-jwt",
+        "X-End-User-Id": "u-tts",
+        "X-Source-Feature": "tts-story",
+      },
+      body: JSON.stringify({
+        input: longInput,
+        voice: "Easton",
+      }),
+    });
+
+    expect(res.status).toBe(200);
+    await res.arrayBuffer();
+    await new Promise((r) => setTimeout(r, 15));
+
+    const logs = fx.db.queryLogs({ limit: 10, offset: 0 });
+    expect(logs).toHaveLength(1);
+    const ttsSessionId = logs[0]!.session_id;
+    expect(ttsSessionId).toBeTruthy();
+
+    const adminSessions = fx.db.querySessions({ limit: 10, offset: 0 });
+    expect(adminSessions).toHaveLength(1);
+    expect(adminSessions[0]).toMatchObject({
+      session_id: ttsSessionId,
+      source_id: "voice-app",
+      provider_instance_id: "tts",
+      last_status: "success",
+      tts_meta: {
+        voice: "Easton",
+        model: TTS_MODEL,
+        format: "wav",
+        inputChars: longInput.length,
+        audioBytes: chunkA.byteLength,
+      },
+    });
+
+    const detail = fx.db.getSessionDetail({ sessionId: ttsSessionId! });
+    expect(detail.provider).toBe("tts");
+    expect(detail.sourceId).toBe("voice-app");
+    expect(detail.sourceFeature).toBe("tts-story");
+    expect(detail.lastStatus).toBe("success");
+    expect(detail.tts).toMatchObject({
+      voice: "Easton",
+      model: TTS_MODEL,
+      format: "wav",
+      inputChars: longInput.length,
+      audioBytes: chunkA.byteLength,
+    });
+    expect(detail.turns).toHaveLength(1);
+    expect(detail.turns[0]?.userPrompt).toBe(longInput);
+    expect(detail.turns[0]?.status).toBe("success");
+
+    // Chat conversation list and eviction must ignore TTS sessions.
+    const actorChatSessions = fx.db.listSessionsForActor({
+      sourceId: "voice-app",
+      actorKey: "user:voice-app:u-tts",
+      limit: 10,
+      offset: 0,
+    });
+    expect(actorChatSessions).toHaveLength(0);
+
+    fx.db.resolveOrCreateSession({
+      fallbackSessionId: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+      sourceId: "voice-app",
+      actorKey: "user:voice-app:u-tts",
+      providerInstanceId: "mock",
+    });
+    const evicted = fx.db.evictExcessUserSessions({
+      sourceId: "voice-app",
+      actorKey: "user:voice-app:u-tts",
+      maxSessions: 1,
+    });
+    expect(evicted).toHaveLength(0);
+  });
+
+  it("backfills legacy request_logs TTS rows into preview-only sessions on migration", () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "oc-tts-backfill-"));
+    const dbPath = path.join(tmpDir, "legacy.db");
+    const legacyId = "12345678-1234-4123-8123-1234567890ab";
+    const seed = new ConnectorDatabase(dbPath);
+    seed.insertRequestLog({
+      id: legacyId,
+      sourceId: "needsafriend-prod",
+      sourceType: "tunnel",
+      sourceFeature: "needsafriend-tts",
+      actorKey: "source:needsafriend-prod",
+      providerInstanceId: "tts",
+      sessionId: null,
+      status: "success",
+      durationMs: 3200,
+      promptPreview: "[tts Hadley 836c] Warm lantern light wraps around you.",
+    });
+    seed.close();
+
+    const migrated = new ConnectorDatabase(dbPath);
+    const sessions = migrated.querySessions({ limit: 10, offset: 0 });
+    expect(sessions).toHaveLength(1);
+    expect(sessions[0]).toMatchObject({
+      session_id: legacyId,
+      provider_instance_id: "tts",
+      tts_meta: {
+        voice: "Hadley",
+        inputChars: 836,
+        previewOnly: true,
+      },
+    });
+    const detail = migrated.getSessionDetail({ sessionId: legacyId });
+    expect(detail.turns[0]?.userPrompt).toBe("Warm lantern light wraps around you.");
+    expect(detail.tts?.previewOnly).toBe(true);
+    migrated.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 });

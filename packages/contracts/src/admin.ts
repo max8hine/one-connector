@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { ProviderInstanceIdSchema } from "./identifiers.ts";
 import { ProviderStatusSnapshotSchema } from "./provider.ts";
+import { TtsSessionMetaSchema } from "./tts.ts";
 
 export const SourceTypeSchema = z.enum(["tunnel", "local"]);
 export type SourceType = z.infer<typeof SourceTypeSchema>;
@@ -102,6 +103,7 @@ export const SessionSummarySchema = z.object({
   total_output_tokens: z.number().int().nonnegative(),
   last_status: RequestStatusSchema.nullable(),
   last_prompt_preview: z.string().nullable(),
+  tts_meta: TtsSessionMetaSchema.nullable().optional(),
   created_at: z.string(),
   updated_at: z.string(),
 });

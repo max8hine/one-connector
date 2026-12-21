@@ -43,7 +43,7 @@ const UNSAFE_PROMPT_PATTERNS: readonly UnsafePattern[] = [
   {
     name: "host_secret_access",
     regex:
-      /(?:\bLOCAL_API_KEY\b|\bTUNNEL_API_KEY\b|\bGEMINI_API_KEY\b|\bCF_ACCESS_[A-Z_]+\b|\bACTOR_HASH_SECRET\b|\/etc\/(?:passwd|shadow)|~\/\.ssh|~\/\.gemini|\b\.env\b)/i,
+      /(?:\bLOCAL_API_KEY\b|\bTUNNEL_API_KEY\b|\bCF_ACCESS_[A-Z_]+\b|\bACTOR_HASH_SECRET\b|\/etc\/(?:passwd|shadow)|~\/\.ssh|~\/\.gemini|\b\.env\b)/i,
   },
   {
     name: "shell_rce_payload",

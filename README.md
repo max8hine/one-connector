@@ -213,7 +213,7 @@ Send these headers on every call (`POST`, `GET`, and `DELETE`):
 All `/v1/*` endpoints are OpenAI-compatible and return `{ error: { message, type, param, code } }` on failure. See [docs/openai-migration.md](./docs/openai-migration.md) if migrating from the removed legacy routes.
 
 1. **Models — `GET /v1/models` & `GET /v1/models/:model`**
-   - Lists registered provider IDs, effective pinned models (including `AGY_IMAGE_MODEL` when set), and `gemini-3.8-flash-lite-tts` when TTS is enabled.
+   - Lists registered provider IDs, effective pinned models (including `AGY_IMAGE_MODEL` when set), and `phonon:40m-en` (or `OLLAMA_TTS_MODEL`) when TTS is enabled.
 2. **Chat Completions — `POST /v1/chat/completions`**
    - Supports `stream: true` (`chat.completion.chunk` SSE ending in `data: [DONE]`, optional `stream_options.include_usage`) and non-streaming JSON.
    - Persist the returned `X-Session-Id` header immediately and send it on follow-up turns for stateful multi-turn sessions (when omitted, prior messages in `messages` are flattened).
@@ -221,7 +221,7 @@ All `/v1/*` endpoints are OpenAI-compatible and return `{ error: { message, type
    - Body: `{ "model"?: "antigravity", "prompt": "...", "size"?: "1024x1024", "n"?: 1, "response_format"?: "b64_json" }` (16 KB body limit).
    - Returns `{ created, data: [{ b64_json }] }`. Supported sizes: `auto`/`256x256`/`512x512`/`1024x1024` (`1:1`), `1024x768`/`1280x960` (`4:3`), `1280x720`/`1536x1024`/`1792x1024` (`16:9`).
 4. **Audio Speech — `POST /v1/audio/speech`**
-   - OpenAI-compatible speech synthesis powered by Gemini 3.8 Flash-Lite TTS.
+   - OpenAI-compatible speech synthesis powered by local Ollama Phonon TTS (`phonon:40m-en`).
 5. **Conversations — `POST /v1/conversations`, `GET /v1/conversations`, `GET /v1/conversations/:id`, `GET /v1/conversations/:id/items`, `DELETE /v1/conversations/:id`**
    - Actor-scoped conversation management and detached turn recovery (`metadata.in_progress === "true"` while running; latest assistant item status `"in_progress" | "completed" | "incomplete"`). `GET /v1/conversations` is a connector list extension matching OpenAI's `{ object: "list", data, first_id, last_id, has_more }` envelope.
 6. **Health check — `GET /health`**
@@ -284,10 +284,10 @@ curl -N -X POST http://127.0.0.1:4310/v1/chat/completions \
 
 OpenAI Chat Completions & Models compatibility routed through `SecurityGuard`, fail-closed auth, model pinning, concurrency semaphore, detached execution, and SQLite logging:
 
-- `GET /v1/models` lists registered chat provider IDs (`antigravity`, `claude-code`, `mock`), the caller's effective pinned model, `AGY_IMAGE_MODEL` (when set), and `gemini-3.8-flash-lite-tts` when the TTS provider is enabled.
+- `GET /v1/models` lists registered chat provider IDs (`antigravity`, `claude-code`, `mock`), the caller's effective pinned model, `AGY_IMAGE_MODEL` (when set), and `phonon:40m-en` (or `OLLAMA_TTS_MODEL`) when the TTS provider is enabled.
 - `GET /v1/models/:model` returns the matching model object or `404 model_not_found`.
 - `POST /v1/chat/completions` supports both streaming (`stream: true`, `chat.completion.chunk` SSE ending in `data: [DONE]`, optional `stream_options.include_usage`) and non-streaming JSON responses.
-- Model pinning is fail-closed: only registered chat provider IDs, the caller's pinned model (`SOURCE_MODEL_MAP` / `AGY_DEFAULT_MODEL` / `SOURCE_CLAUDE_MODEL_MAP` / `CLAUDE_DEFAULT_MODEL`), or `default`/`auto` are accepted; unpinned models (including `gemini-3.8-flash-lite-tts`) return `404 model_not_found`.
+- Model pinning is fail-closed: only registered chat provider IDs, the caller's pinned model (`SOURCE_MODEL_MAP` / `AGY_DEFAULT_MODEL` / `SOURCE_CLAUDE_MODEL_MAP` / `CLAUDE_DEFAULT_MODEL`), or `default`/`auto` are accepted; unpinned models (including `phonon:40m-en`) return `404 model_not_found`.
 - Custom `system`/`developer` messages, `tools`/`functions`, `n > 1`, and multimodal `image_url` parts are rejected while global profile locking is active. Sampling parameters (`temperature`, `top_p`, `stop`, `max_tokens`, `max_completion_tokens`) are accepted and ignored by headless CLIs.
 - Pass `X-Session-Id: <uuid>` for stateful multi-turn sessions (returned on every completion response).
 
@@ -300,34 +300,27 @@ OpenAI Images Generations endpoint backed by Antigravity image generation (16 KB
 - Only `n=1` and `response_format="b64_json"` are supported.
 - Response JSON: `{ "created": 1734700000, "data": [{ "b64_json": "..." }] }`.
 
-### `POST /v1/audio/speech` (Gemini 3.8 Flash-Lite TTS)
+### `POST /v1/audio/speech` (Local Ollama Phonon TTS)
 
-Single-speaker, stateless OpenAI-compatible speech synthesis powered directly by Google's **Gemini 3.8 Flash-Lite TTS** via the `@google/genai` Interactions API (`store: false`). It runs behind the same Cloudflare Access / API key auth, `SecurityGuard` rate limits, prompt inspection, emergency cutoff, and SQLite `request_logs` observability as chat traffic, while using its own dedicated concurrency pool (`TTS_MAX_CONCURRENT_JOBS`, default `4`).
+Single-speaker, stateless OpenAI-compatible speech synthesis powered by local **Ollama Phonon** (`phonon:40m-en`) via Ollama's local HTTP API (`http://127.0.0.1:11434/v1/audio/speech`). It runs behind the same Cloudflare Access / API key auth, `SecurityGuard` rate limits, prompt inspection, emergency cutoff, and SQLite `request_logs` observability as chat traffic, while using its own dedicated concurrency pool (`TTS_MAX_CONCURRENT_JOBS`, default `4`).
 
-- **Hardcoded server parameters** (client-supplied `model`, `response_format`, `stream_format`, `stream`, and `speed` are silently ignored so OpenAI SDK payloads work seamlessly):
-  - `model`: `"gemini-3.8-flash-lite-tts"`
-  - `response_format`: `"wav"` (requests clean `audio/l16` 24 kHz 16-bit mono LE PCM upstream and prepends a single 44-byte streaming WAV header downstream to avoid Gemini's embedded C2PA chunk)
+- **Hardcoded server parameters** (client-supplied `model`, `response_format`, `stream_format`, `stream`, `speed`, and `instructions` are silently ignored so OpenAI SDK payloads work seamlessly):
+  - `model`: `OLLAMA_TTS_MODEL` (default `"phonon:40m-en"`)
+  - `response_format`: `"wav"` (24 kHz 16-bit mono LE PCM streamed directly from Ollama)
   - `stream_format`: `"audio"` (chunked binary WAV stream with `Cache-Control: no-store`)
 - **Request JSON body**:
-  - `input` (string, required): Text to synthesize (max `TTS_MAX_INPUT_CHARS`, default `4096`, hard max `8192`). Inline vocal tags such as `<laugh>`, `<sigh>`, `<cough>`, `<breath>`, `<short pause>`, and `|mhm|` are passed through verbatim.
-  - `voice` (string, optional, default `TTS_DEFAULT_VOICE` = `"Enceladus"`): Case-insensitive match against the 30 prebuilt Gemini TTS voices below or any alias defined in `TTS_VOICE_ALIAS_MAP`. Unknown voices return `400 invalid_voice`.
-  - `emotion` (string, optional, max `100` chars): Short emotion tag mapped into Gemini `speech_metadata.style`.
-  - `instructions` (string, optional, max `500` chars): Delivery/style guidance combined with `emotion` into `speech_metadata.style`.
-- **Auto-enablement & `/health`**:
-  - Setting `GEMINI_API_KEY` automatically registers the `tts` provider (`status: "ready"`) unless `ENABLE_TTS_PROVIDER=false`.
-  - Setting `ENABLE_TTS_PROVIDER=true` without `GEMINI_API_KEY` registers `tts` with `status: "unavailable"` (`/health` reports `"degraded"`).
-  - When neither is set, `tts` is not registered (`/health` remains `"ok"`), and `POST /v1/audio/speech` returns `503 tts_unavailable`.
-- **Pre-header error handling**: The connector awaits the first event from Gemini before sending `200 OK`, so immediate upstream failures (`429`, `502`, `503`, `504`) return proper OpenAI-formatted JSON errors instead of a truncated audio stream.
+  - `input` (string, required): Text to synthesize (max `TTS_MAX_INPUT_CHARS`, default `4096`, hard max `8192`).
+  - `voice` (string, optional, default `TTS_DEFAULT_VOICE` = `"default"`): Case-insensitive match against the supported voices below or any alias defined in `TTS_VOICE_ALIAS_MAP`. Unknown voices return `400 invalid_voice`.
+- **Opt-in enablement & `/health`**:
+  - Always opt-in: set `ENABLE_TTS_PROVIDER=true` (and ensure `ollama pull phonon:40m-en` has been run locally).
+  - When enabled, `/health` checks `GET ${OLLAMA_BASE_URL}/api/tags` and reports `status: "ready"` when the model is installed, or `status: "unavailable"` (`/health` reports `"degraded"`) if Ollama is unreachable or the model is missing.
+  - When `ENABLE_TTS_PROVIDER` is unset or `false`, `tts` is not registered (`/health` remains `"ok"`), and `POST /v1/audio/speech` returns `503 tts_unavailable`.
+- **Pre-header error handling**: The connector awaits the first chunk from Ollama before sending `200 OK`, so immediate upstream failures (`400`, `429`, `502`, `503`, `504`) return proper OpenAI-formatted JSON errors instead of a truncated audio stream.
 
-**Available Gemini TTS Voices (30):**
+**Available Ollama Phonon Voices (6):**
 
-|             |                 |                |             |              |               |
-| ----------- | --------------- | -------------- | ----------- | ------------ | ------------- |
-| `Zephyr`    | `Puck`          | `Charon`       | `Kore`      | `Fenrir`     | `Leda`        |
-| `Orus`      | `Aoede`         | `Callirrhoe`   | `Autonoe`   | `Enceladus`  | `Iapetus`     |
-| `Umbriel`   | `Algieba`       | `Despina`      | `Erinome`   | `Algenib`    | `Rasalgethi`  |
-| `Laomedeia` | `Achernar`      | `Alnilam`      | `Schedar`   | `Gacrux`     | `Pulcherrima` |
-| `Achird`    | `Zubenelgenubi` | `Vindemiatrix` | `Sadachbia` | `Sadaltager` | `Sulafat`     |
+| `default` | `Zoey` | `Easton` | `Freya` | `Hugh` | `Hadley` |
+| --------- | ------ | -------- | ------- | ------ | -------- |
 
 ### `POST /v1/conversations`, `GET /v1/conversations`, `GET /v1/conversations/:id`, `GET /v1/conversations/:id/items`, & `DELETE /v1/conversations/:id`
 

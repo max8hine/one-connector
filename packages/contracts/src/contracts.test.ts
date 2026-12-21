@@ -1,8 +1,6 @@
 import { describe, expect, it } from "vite-plus/test";
 import {
   ChatStreamRequestSchema,
-  GEMINI_TTS_VOICES,
-  GeminiTtsVoiceSchema,
   MAX_FOLLOW_UP_CHARS,
   MAX_USER_PROMPT_CHARS,
   OpenAIChatCompletionChunkSchema,
@@ -20,6 +18,8 @@ import {
   SessionDetailResponseSchema,
   StreamEventSchema,
   TTS_MAX_INPUT_CHARS,
+  TTS_VOICES,
+  TtsVoiceSchema,
   createChatStreamRequestSchema,
   createOpenAISpeechRequestSchema,
 } from "./index.ts";
@@ -213,6 +213,7 @@ describe("OpenAI compatibility schemas", () => {
       OpenAIChatCompletionRequestSchema.safeParse({
         model: "default",
         messages: [{ role: "user", content: [{ type: "text", text: "Hi there" }] }],
+        store: false,
       }).success,
     ).toBe(true);
 
@@ -375,33 +376,30 @@ describe("OpenAI Conversations schemas", () => {
 });
 
 describe("OpenAISpeechRequestSchema", () => {
-  it("contains all 30 prebuilt Gemini TTS voices", () => {
-    expect(GEMINI_TTS_VOICES).toHaveLength(30);
-    for (const voice of GEMINI_TTS_VOICES) {
-      expect(GeminiTtsVoiceSchema.safeParse(voice).success).toBe(true);
+  it("contains all supported Ollama Phonon TTS voices", () => {
+    expect(TTS_VOICES).toEqual(["default", "Zoey", "Easton", "Freya", "Hugh", "Hadley"]);
+    for (const voice of TTS_VOICES) {
+      expect(TtsVoiceSchema.safeParse(voice).success).toBe(true);
     }
-    expect(GeminiTtsVoiceSchema.safeParse("alloy").success).toBe(false);
+    expect(TtsVoiceSchema.safeParse("alloy").success).toBe(false);
   });
 
-  it("validates speech payloads and silently strips hardcoded override fields", () => {
+  it("validates speech payloads and silently strips unsupported override fields", () => {
     const parsed = OpenAISpeechRequestSchema.safeParse({
       model: "tts-1",
       response_format: "mp3",
       stream_format: "sse",
       stream: false,
       speed: 1.5,
-      input: "Hello! <laugh>",
-      voice: "Kore",
-      emotion: "cheerful",
       instructions: "Bright and warm tone",
+      input: "Hello from Ollama Phonon!",
+      voice: "Zoey",
     });
     expect(parsed.success).toBe(true);
     if (parsed.success) {
       expect(parsed.data).toEqual({
-        input: "Hello! <laugh>",
-        voice: "Kore",
-        emotion: "cheerful",
-        instructions: "Bright and warm tone",
+        input: "Hello from Ollama Phonon!",
+        voice: "Zoey",
       });
     }
   });

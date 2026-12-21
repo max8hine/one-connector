@@ -1,16 +1,23 @@
+import crypto from "node:crypto";
 import type { Context } from "hono";
 import type { ContentfulStatusCode } from "hono/utils/http-status";
 import {
+  MAX_SESSION_TITLE_CHARS,
   TTS_CONTENT_TYPE,
   TTS_MAX_INPUT_CHARS,
+  TTS_MODEL,
+  TTS_RESPONSE_FORMAT,
+  TTS_VOICES,
   createOpenAISpeechRequestSchema,
   type OpenAIErrorType,
   type RequestStatus,
+  type SessionTurnStatus,
   type SourceType,
   type TtsErrorCode,
+  type TtsSessionMeta,
   type Usage,
 } from "@one-connector/contracts";
-import { buildTtsStyle, resolveTtsVoice } from "@one-connector/provider-tts";
+import { resolveTtsVoice } from "@one-connector/provider-tts";
 import { DEFAULT_TTS_MAX_CONCURRENT_JOBS, DEFAULT_TTS_TIMEOUT_MS } from "./config.ts";
 import { buildOpenAIErrorBody } from "./openaiCompat.ts";
 import type { SecurityGuard } from "./security/securityGuard.ts";
@@ -211,32 +218,63 @@ export async function handleOpenAISpeechRequest(
 
   if (!voice) {
     return respondOpenAIError(c, 400, {
-      message: `Unknown TTS voice "${req.voice}". Use one of the 30 prebuilt Gemini TTS voices or a configured alias.`,
+      message: `Unknown TTS voice "${req.voice}". Use one of: ${TTS_VOICES.join(", ")} (or a configured alias).`,
       type: "invalid_request_error",
       param: "voice",
       code: "invalid_voice",
     });
   }
 
-  const emotion = req.emotion && req.emotion.length > 0 ? req.emotion : undefined;
-  const instructions =
-    req.instructions && req.instructions.length > 0 ? req.instructions : undefined;
-  const style = buildTtsStyle(emotion, instructions);
-  const promptPreview =
-    `[tts ${voice}${emotion ? `:${emotion}` : ""} ${req.input.length}c] ${req.input}`.slice(
-      0,
-      PROMPT_PREVIEW_MAX_CHARS,
-    );
+  const promptPreview = `[tts ${voice} ${req.input.length}c] ${req.input}`.slice(
+    0,
+    PROMPT_PREVIEW_MAX_CHARS,
+  );
+  const ttsModel = deps.config.ollamaTtsModel ?? TTS_MODEL;
+  const sessionTitle =
+    req.input.replace(/\s+/g, " ").trim().slice(0, MAX_SESSION_TITLE_CHARS) || null;
+  const createTtsSession = (
+    providerInstanceId: string,
+    initialStatus: SessionTurnStatus,
+  ): { sessionId: string; turnId: string; meta: TtsSessionMeta } => {
+    const sessionId = crypto.randomUUID();
+    const turnId = crypto.randomUUID();
+    const meta: TtsSessionMeta = {
+      voice,
+      model: ttsModel,
+      format: TTS_RESPONSE_FORMAT,
+      inputChars: req.input.length,
+      audioBytes: null,
+    };
+    deps.db.resolveOrCreateSession({
+      fallbackSessionId: sessionId,
+      sourceId: source.sourceId,
+      actorKey: actor.actorKey,
+      providerInstanceId,
+    });
+    if (sessionTitle) {
+      deps.db.updateSessionTitle(sessionId, sessionTitle);
+    }
+    deps.db.updateSessionTtsMetadata(sessionId, meta);
+    deps.db.insertSessionTurn({
+      id: turnId,
+      sessionId,
+      requestId,
+      userPrompt: req.input,
+      assistantResponse: null,
+      status: initialStatus,
+    });
+    return { sessionId, turnId, meta };
+  };
 
-  const inspectionText = [req.input, emotion, instructions].filter(Boolean).join("\n");
   const inspection = deps.securityGuard.inspectPrompt({
-    userPrompt: inspectionText,
+    userPrompt: req.input,
     sourceId: source.sourceId,
     actorKey: actor.actorKey,
     requestId,
   });
 
   if (!inspection.safe) {
+    const ttsSession = createTtsSession("tts", "blocked");
     const blockedRow = deps.db.insertRequestLog({
       id: requestId,
       sourceId: source.sourceId,
@@ -244,6 +282,7 @@ export async function handleOpenAISpeechRequest(
       sourceFeature,
       actorKey: actor.actorKey,
       providerInstanceId: "tts",
+      sessionId: ttsSession.sessionId,
       status: "blocked",
       durationMs: 0,
       promptPreview,
@@ -270,6 +309,7 @@ export async function handleOpenAISpeechRequest(
 
   const slot = deps.ttsConcurrencyPool.tryAcquire(requestId, source.sourceType);
   if (!slot) {
+    const ttsSession = createTtsSession(instance.instanceId, "busy");
     const busyRow = deps.db.insertRequestLog({
       id: requestId,
       sourceId: source.sourceId,
@@ -277,6 +317,7 @@ export async function handleOpenAISpeechRequest(
       sourceFeature,
       actorKey: actor.actorKey,
       providerInstanceId: instance.instanceId,
+      sessionId: ttsSession.sessionId,
       status: "busy",
       durationMs: 0,
       promptPreview,
@@ -290,6 +331,8 @@ export async function handleOpenAISpeechRequest(
       code: "server_busy",
     });
   }
+
+  const ttsSession = createTtsSession(instance.instanceId, "running");
 
   const timeoutMs = deps.config.ttsTimeoutMs ?? DEFAULT_TTS_TIMEOUT_MS;
   const startedAt = performance.now();
@@ -340,6 +383,15 @@ export async function handleOpenAISpeechRequest(
     c.req.raw.signal.removeEventListener("abort", onClientAbort);
 
     const durationMs = Math.max(0, Math.round(performance.now() - startedAt));
+    deps.db.updateSessionTurn({
+      id: ttsSession.turnId,
+      assistantResponse: null,
+      status: outcome.status,
+    });
+    deps.db.updateSessionTtsMetadata(ttsSession.sessionId, {
+      ...ttsSession.meta,
+      audioBytes: totalBytes,
+    });
     const logRow = deps.db.insertRequestLog({
       id: requestId,
       sourceId: source.sourceId,
@@ -347,7 +399,7 @@ export async function handleOpenAISpeechRequest(
       sourceFeature,
       actorKey: actor.actorKey,
       providerInstanceId: instance.instanceId,
-      sessionId: null,
+      sessionId: ttsSession.sessionId,
       status: outcome.status,
       durationMs,
       inputTokens: usage?.inputTokens ?? null,
@@ -383,7 +435,6 @@ export async function handleOpenAISpeechRequest(
       .streamSpeech({
         text: req.input,
         voice,
-        style,
         timeoutMs,
         signal: attemptController.signal,
       })

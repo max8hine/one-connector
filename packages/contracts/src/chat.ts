@@ -5,6 +5,7 @@ import {
   ProviderInstanceIdSchema,
   SessionIdSchema,
 } from "./identifiers.ts";
+import { TtsSessionMetaSchema } from "./tts.ts";
 
 export const MAX_SESSION_TITLE_CHARS = 60;
 export const MAX_FOLLOW_UPS_COUNT = 3;
@@ -132,6 +133,14 @@ export const SessionDetailResponseSchema = z.object({
   totalOutputTokens: z.number().int().nonnegative(),
   createdAt: z.string(),
   updatedAt: z.string(),
+  sourceId: z.string().nullable().optional(),
+  sourceType: z.enum(["tunnel", "local"]).nullable().optional(),
+  sourceFeature: z.string().nullable().optional(),
+  actorKey: z.string().nullable().optional(),
+  durationMs: z.number().int().nonnegative().nullable().optional(),
+  lastStatus: z.enum(["success", "error", "busy", "aborted", "blocked"]).nullable().optional(),
+  errorMessage: z.string().nullable().optional(),
+  tts: TtsSessionMetaSchema.nullable().optional(),
   turns: z.array(SessionTurnSchema),
 });
 

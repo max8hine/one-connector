@@ -1,20 +1,16 @@
 import { describe, expect, it } from "vite-plus/test";
-import type { Interactions } from "@google/genai";
 import {
-  GEMINI_TTS_VOICES,
+  TTS_DEFAULT_MODEL,
+  TTS_DEFAULT_OLLAMA_BASE_URL,
   TTS_DEFAULT_VOICE,
-  TTS_MODEL,
-  TTS_UPSTREAM_MIME_TYPE,
+  TTS_VOICES,
 } from "@one-connector/contracts";
 import type { ProviderTtsEvent } from "@one-connector/provider-core";
 import {
-  buildGeminiTtsRequest,
-  buildTtsStyle,
-  createGeminiTtsProviderDriver,
-  createStreamingWavHeader,
+  buildOllamaTtsRequest,
+  createOllamaTtsProviderDriver,
   resolveTtsVoice,
-  type GeminiTtsCreateParams,
-  type GeminiTtsRequestOptions,
+  type OllamaFetch,
 } from "./index.ts";
 
 async function collectEvents(
@@ -27,16 +23,25 @@ async function collectEvents(
   return events;
 }
 
-async function* yieldEvents<T>(items: readonly T[]): AsyncIterable<T> {
-  for (const item of items) {
-    yield item;
-  }
+function makeChunkedResponse(chunks: readonly Uint8Array[], status = 200): Response {
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      for (const chunk of chunks) {
+        controller.enqueue(chunk);
+      }
+      controller.close();
+    },
+  });
+  return new Response(stream, {
+    status,
+    headers: { "Content-Type": "audio/wav" },
+  });
 }
 
-describe("voices and style helpers", () => {
-  it("accepts all 30 prebuilt Gemini TTS voices case-insensitively", () => {
-    expect(GEMINI_TTS_VOICES).toHaveLength(30);
-    for (const voice of GEMINI_TTS_VOICES) {
+describe("voices helper", () => {
+  it("accepts all supported Ollama Phonon voices case-insensitively", () => {
+    expect(TTS_VOICES).toEqual(["default", "Zoey", "Easton", "Freya", "Hugh", "Hadley"]);
+    for (const voice of TTS_VOICES) {
       expect(resolveTtsVoice(voice)).toBe(voice);
       expect(resolveTtsVoice(voice.toLowerCase())).toBe(voice);
       expect(resolveTtsVoice(`  ${voice.toUpperCase()}  `)).toBe(voice);
@@ -46,345 +51,239 @@ describe("voices and style helpers", () => {
   it("uses defaultVoice when voice is omitted or blank", () => {
     expect(resolveTtsVoice(undefined)).toBe(TTS_DEFAULT_VOICE);
     expect(resolveTtsVoice("   ")).toBe(TTS_DEFAULT_VOICE);
-    expect(resolveTtsVoice(undefined, { defaultVoice: "Puck" })).toBe("Puck");
+    expect(resolveTtsVoice(undefined, { defaultVoice: "Zoey" })).toBe("Zoey");
   });
 
   it("resolves aliases case-insensitively and rejects unknown voices", () => {
-    const aliases = { alloy: "Kore", nova: "Zephyr" } as const;
-    expect(resolveTtsVoice("ALLOY", { voiceAliases: aliases })).toBe("Kore");
-    expect(resolveTtsVoice("nova", { voiceAliases: aliases })).toBe("Zephyr");
+    const aliases = { alloy: "Zoey", nova: "Hadley" } as const;
+    expect(resolveTtsVoice("ALLOY", { voiceAliases: aliases })).toBe("Zoey");
+    expect(resolveTtsVoice("nova", { voiceAliases: aliases })).toBe("Hadley");
     expect(resolveTtsVoice("unknown-voice", { voiceAliases: aliases })).toBeNull();
-  });
-
-  it("composes style from emotion and instructions", () => {
-    expect(buildTtsStyle()).toBeUndefined();
-    expect(buildTtsStyle("  ", "  ")).toBeUndefined();
-    expect(buildTtsStyle("excited")).toBe("Emotion: excited");
-    expect(buildTtsStyle(undefined, "Calm, measured cadence")).toBe("Calm, measured cadence");
-    expect(buildTtsStyle("warm", "Speak softly")).toBe("Emotion: warm. Speak softly");
   });
 });
 
-describe("buildGeminiTtsRequest", () => {
-  it("builds a stateless streaming wav request with inline vocal tags preserved", () => {
-    const text = "Hey there! <laugh> That was wild <sigh> |mhm|";
-    const req = buildGeminiTtsRequest({
-      text,
-      voice: "Aoede",
-      style: "Emotion: playful. Upbeat delivery",
-      timeoutMs: 10_000,
-      signal: new AbortController().signal,
+describe("buildOllamaTtsRequest", () => {
+  it("builds a clean OpenAI-compatible Ollama speech payload", () => {
+    const req = buildOllamaTtsRequest(TTS_DEFAULT_MODEL, {
+      text: "Hello from Ollama Phonon!",
+      voice: "Zoey",
     });
 
     expect(req).toEqual({
-      model: TTS_MODEL,
-      store: false,
-      stream: true,
-      input: [
-        {
-          type: "user_input",
-          content: [
-            {
-              type: "text",
-              text,
-              annotations: [
-                {
-                  type: "speech_metadata",
-                  style: "Emotion: playful. Upbeat delivery",
-                },
-              ],
-            },
-          ],
-        },
-      ],
-      response_format: {
-        type: "audio",
-        mime_type: TTS_UPSTREAM_MIME_TYPE,
-      },
-      generation_config: {
-        speech_config: [{ voice: "Aoede" }],
-      },
+      model: "phonon:40m-en",
+      input: "Hello from Ollama Phonon!",
+      voice: "Zoey",
     });
-  });
-
-  it("omits annotations when style is absent", () => {
-    const req = buildGeminiTtsRequest({
-      text: "Hello world",
-      voice: "Kore",
-      timeoutMs: 10_000,
-      signal: new AbortController().signal,
-    });
-    expect(req.input).toEqual([
-      {
-        type: "user_input",
-        content: [{ type: "text", text: "Hello world" }],
-      },
-    ]);
   });
 });
 
-describe("geminiTtsProviderDriver", () => {
-  it("reports passiveCheck status without leaking API keys", async () => {
-    const secret = "AIzaSy-super-secret-test-key";
-    const driver = createGeminiTtsProviderDriver();
+describe("OllamaTtsProviderInstance", () => {
+  it("reports ready in passiveCheck/activeProbe when Ollama has the model installed", async () => {
+    let seenUrl = "";
+    const fetchImpl: OllamaFetch = async (input) => {
+      seenUrl = String(input);
+      return new Response(
+        JSON.stringify({
+          models: [{ name: "phonon:40m-en", model: "phonon:40m-en", capabilities: ["speech"] }],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    };
 
-    const ready = driver.create({
-      instanceId: "tts",
-      timeoutMs: 10_000,
-      config: { apiKey: secret, defaultVoice: "Kore", apiVersion: "v1beta" },
-    });
-    const readySnap = await ready.passiveCheck();
-    expect(readySnap.status).toBe("ready");
-    expect(readySnap.capabilities.tts).toBe(true);
-    expect(readySnap.capabilities.streaming).toBe(false);
-    expect(JSON.stringify(readySnap)).not.toContain(secret);
-
-    const activeSnap = await ready.activeProbe("/tmp/unused");
-    expect(activeSnap.status).toBe("ready");
-    expect(JSON.stringify(activeSnap)).not.toContain(secret);
-
-    const missing = driver.create({
-      instanceId: "tts",
-      timeoutMs: 10_000,
-      config: { defaultVoice: "Kore", apiVersion: "v1beta" },
-    });
-    const missingSnap = await missing.passiveCheck();
-    expect(missingSnap.status).toBe("unavailable");
-    expect(missingSnap.detail).toContain("GEMINI_API_KEY");
-  });
-
-  it("decodes streamed audio/l16 chunks into a single continuous WAV stream and emits done with usage", async () => {
-    let capturedParams: GeminiTtsCreateParams | undefined;
-    let capturedOptions: GeminiTtsRequestOptions | undefined;
-
-    // Deliberately split a 16-bit PCM sample across chunk1 and chunk2.
-    const chunk1 = Uint8Array.from([0x7f, 0x80, 0x81]);
-    const chunk2 = Uint8Array.from([0x82, 0xfe, 0xff]);
-    const expectedHeader = createStreamingWavHeader({ sampleRate: 24_000, channels: 1 });
-
-    const driver = createGeminiTtsProviderDriver({
-      clientFactory: () => ({
-        interactions: {
-          create: async (params, options) => {
-            capturedParams = params;
-            capturedOptions = options;
-            return yieldEvents<Interactions.InteractionSSEEvent>([
-              {
-                event_type: "step.delta",
-                index: 0,
-                delta: {
-                  type: "audio",
-                  mime_type: "audio/l16",
-                  sample_rate: 24_000,
-                  channels: 1,
-                  data: Buffer.from(chunk1).toString("base64"),
-                },
-              },
-              {
-                event_type: "step.delta",
-                index: 0,
-                delta: {
-                  type: "text",
-                  text: "ignored non-audio delta",
-                },
-              },
-              {
-                event_type: "step.delta",
-                index: 0,
-                delta: {
-                  type: "audio",
-                  mime_type: "audio/l16",
-                  sample_rate: 24_000,
-                  channels: 1,
-                  data: Buffer.from(chunk2).toString("base64"),
-                },
-              },
-              {
-                event_type: "interaction.completed",
-                interaction: {
-                  id: "inter-1",
-                  status: "completed",
-                  usage: {
-                    total_input_tokens: 18,
-                    total_output_tokens: 42,
-                  },
-                },
-              },
-            ]);
-          },
-        },
-      }),
-    });
-
+    const driver = createOllamaTtsProviderDriver({ fetchImpl });
     const instance = driver.create({
       instanceId: "tts",
-      timeoutMs: 12_000,
-      config: { apiKey: "test-key", defaultVoice: "Kore", apiVersion: "v1beta" },
+      timeoutMs: 10_000,
+      config: {
+        baseUrl: `${TTS_DEFAULT_OLLAMA_BASE_URL}/`,
+        model: TTS_DEFAULT_MODEL,
+        defaultVoice: "default",
+        healthCheckTimeoutMs: 2_000,
+      },
     });
 
-    const ac = new AbortController();
+    const passive = await instance.passiveCheck();
+    expect(seenUrl).toBe("http://127.0.0.1:11434/api/tags");
+    expect(passive.status).toBe("ready");
+    expect(passive.capabilities.tts).toBe(true);
+    expect(passive.detail).toContain("phonon:40m-en");
+
+    const active = await instance.activeProbe("/tmp");
+    expect(active.status).toBe("ready");
+  });
+
+  it("reports unavailable when the configured model is not installed", async () => {
+    const fetchImpl: OllamaFetch = async () =>
+      new Response(JSON.stringify({ models: [{ name: "llama3.2:latest" }] }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+
+    const driver = createOllamaTtsProviderDriver({ fetchImpl });
+    const instance = driver.create({
+      instanceId: "tts",
+      timeoutMs: 10_000,
+      config: driver.defaultConfig(),
+    });
+
+    const check = await instance.passiveCheck();
+    expect(check.status).toBe("unavailable");
+    expect(check.detail).toContain("ollama pull phonon:40m-en");
+  });
+
+  it("reports unavailable when Ollama daemon is unreachable", async () => {
+    const fetchImpl: OllamaFetch = async () => {
+      throw new TypeError("fetch failed");
+    };
+
+    const driver = createOllamaTtsProviderDriver({ fetchImpl });
+    const instance = driver.create({
+      instanceId: "tts",
+      timeoutMs: 10_000,
+      config: driver.defaultConfig(),
+    });
+
+    const check = await instance.passiveCheck();
+    expect(check.status).toBe("unavailable");
+    expect(check.detail).toContain("unreachable");
+  });
+
+  it("streams WAV chunks verbatim from Ollama /v1/audio/speech", async () => {
+    const chunkA = Uint8Array.from([0x52, 0x49, 0x46, 0x46]);
+    const chunkB = Uint8Array.from([0x01, 0x02, 0x03, 0x04]);
+    let seenUrl = "";
+    let seenBody = "";
+
+    const fetchImpl: OllamaFetch = async (input, init) => {
+      seenUrl = String(input);
+      seenBody = typeof init?.body === "string" ? init.body : "";
+      return makeChunkedResponse([chunkA, chunkB]);
+    };
+
+    const driver = createOllamaTtsProviderDriver({ fetchImpl });
+    const instance = driver.create({
+      instanceId: "tts",
+      timeoutMs: 10_000,
+      config: driver.defaultConfig(),
+    });
+
     const events = await collectEvents(
       instance.streamSpeech!({
-        text: "Test <laugh> speech",
-        voice: "Puck",
-        style: "Emotion: happy",
-        timeoutMs: 12_000,
-        signal: ac.signal,
+        text: "Hello local world",
+        voice: "Hadley",
+        timeoutMs: 10_000,
+        signal: new AbortController().signal,
       }),
     );
 
-    expect(capturedParams?.model).toBe(TTS_MODEL);
-    expect(capturedOptions?.signal).toBe(ac.signal);
-    expect(capturedOptions?.timeout_ms).toBe(12_000);
-    expect(expectedHeader.byteLength).toBe(44);
-    expect(Buffer.from(expectedHeader).subarray(0, 4).toString("ascii")).toBe("RIFF");
-    expect(Buffer.from(expectedHeader).subarray(8, 12).toString("ascii")).toBe("WAVE");
-    expect(Buffer.from(expectedHeader).readUInt32LE(24)).toBe(24_000);
-    expect(Buffer.from(expectedHeader).readUInt16LE(22)).toBe(1);
-    expect(Buffer.from(expectedHeader).readUInt16LE(34)).toBe(16);
+    expect(seenUrl).toBe("http://127.0.0.1:11434/v1/audio/speech");
+    expect(JSON.parse(seenBody)).toEqual({
+      model: "phonon:40m-en",
+      input: "Hello local world",
+      voice: "Hadley",
+    });
     expect(events).toEqual([
-      {
-        type: "audio",
-        chunk: Uint8Array.from([...expectedHeader, 0x7f, 0x80]),
-      },
-      {
-        type: "audio",
-        chunk: Uint8Array.from([0x81, 0x82, 0xfe, 0xff]),
-      },
-      { type: "done", usage: { inputTokens: 18, outputTokens: 42 } },
+      { type: "audio", chunk: chunkA },
+      { type: "audio", chunk: chunkB },
+      { type: "done" },
     ]);
   });
 
-  it("handles empty stream cleanly with done", async () => {
-    const driver = createGeminiTtsProviderDriver({
-      clientFactory: () => ({
-        interactions: {
-          create: async () => yieldEvents<Interactions.InteractionSSEEvent>([]),
-        },
-      }),
-    });
+  it("maps Ollama HTTP error responses to structured TtsErrorCodes", async () => {
+    let status = 400;
+    let body = JSON.stringify({ error: { message: "instructions are not supported" } });
 
+    const fetchImpl: OllamaFetch = async () =>
+      new Response(body, {
+        status,
+        headers: { "Content-Type": "application/json" },
+      });
+
+    const driver = createOllamaTtsProviderDriver({ fetchImpl });
     const instance = driver.create({
       instanceId: "tts",
       timeoutMs: 10_000,
-      config: { apiKey: "test-key", defaultVoice: "Kore", apiVersion: "v1beta" },
+      config: driver.defaultConfig(),
     });
 
-    const events = await collectEvents(
+    const badReq = await collectEvents(
       instance.streamSpeech!({
         text: "Hi",
-        voice: "Kore",
+        voice: "default",
         timeoutMs: 10_000,
         signal: new AbortController().signal,
       }),
     );
+    expect(badReq).toEqual([
+      { type: "error", code: "UNSUPPORTED", message: "instructions are not supported" },
+    ]);
 
-    expect(events).toEqual([{ type: "done", usage: undefined }]);
+    status = 404;
+    body = JSON.stringify({ error: { message: "model not found" } });
+    const notFound = await collectEvents(
+      instance.streamSpeech!({
+        text: "Hi",
+        voice: "default",
+        timeoutMs: 10_000,
+        signal: new AbortController().signal,
+      }),
+    );
+    expect(notFound).toEqual([
+      { type: "error", code: "UNAVAILABLE", message: "model not found" },
+    ]);
+
+    status = 500;
+    body = "internal ollama crash";
+    const serverErr = await collectEvents(
+      instance.streamSpeech!({
+        text: "Hi",
+        voice: "default",
+        timeoutMs: 10_000,
+        signal: new AbortController().signal,
+      }),
+    );
+    expect(serverErr).toEqual([
+      { type: "error", code: "PROVIDER_ERROR", message: "internal ollama crash" },
+    ]);
   });
 
-  it("classifies rate limits, redacts secrets, and handles aborts", async () => {
-    const secret = "secret-gemini-key-123";
-    const rateLimitedDriver = createGeminiTtsProviderDriver({
-      clientFactory: () => ({
-        interactions: {
-          create: async () => {
-            throw Object.assign(new Error(`429 RESOURCE_EXHAUSTED for key ${secret}`), {
-              status: 429,
-            });
-          },
-        },
-      }),
-    });
+  it("handles pre-aborted signals and connection refused errors", async () => {
+    const fetchImpl: OllamaFetch = async () => {
+      const err = new TypeError("fetch failed");
+      (err as { cause?: unknown }).cause = { code: "ECONNREFUSED" };
+      throw err;
+    };
 
-    const instance = rateLimitedDriver.create({
+    const driver = createOllamaTtsProviderDriver({ fetchImpl });
+    const instance = driver.create({
       instanceId: "tts",
       timeoutMs: 10_000,
-      config: { apiKey: secret, defaultVoice: "Kore", apiVersion: "v1beta" },
+      config: driver.defaultConfig(),
     });
 
-    const rateEvents = await collectEvents(
-      instance.streamSpeech!({
-        text: "Hi",
-        voice: "Kore",
-        timeoutMs: 10_000,
-        signal: new AbortController().signal,
-      }),
-    );
-    expect(rateEvents).toHaveLength(1);
-    expect(rateEvents[0]).toMatchObject({ type: "error", code: "RATE_LIMITED" });
-    if (rateEvents[0]?.type === "error") {
-      expect(rateEvents[0].message).not.toContain(secret);
-      expect(rateEvents[0].message).toContain("[REDACTED]");
-    }
-
-    const ac = new AbortController();
-    ac.abort();
+    const aborted = new AbortController();
+    aborted.abort();
     const cancelEvents = await collectEvents(
       instance.streamSpeech!({
         text: "Hi",
-        voice: "Kore",
+        voice: "default",
         timeoutMs: 10_000,
-        signal: ac.signal,
+        signal: aborted.signal,
       }),
     );
     expect(cancelEvents).toEqual([
       { type: "error", code: "CANCELLED", message: "Speech synthesis cancelled" },
     ]);
-  });
 
-  it("returns error event when stream emits upstream error event", async () => {
-    const driver = createGeminiTtsProviderDriver({
-      clientFactory: () => ({
-        interactions: {
-          create: async () =>
-            yieldEvents<Interactions.InteractionSSEEvent>([
-              {
-                event_type: "error",
-                error: { code: "RESOURCE_EXHAUSTED", message: "Too many requests" },
-              },
-            ]),
-        },
-      }),
-    });
-    const instance = driver.create({
-      instanceId: "tts",
-      timeoutMs: 10_000,
-      config: { apiKey: "k", defaultVoice: "Kore", apiVersion: "v1beta" },
-    });
-    const events = await collectEvents(
+    const connRefused = await collectEvents(
       instance.streamSpeech!({
         text: "Hi",
-        voice: "Kore",
+        voice: "default",
         timeoutMs: 10_000,
         signal: new AbortController().signal,
       }),
     );
-    expect(events).toEqual([{ type: "error", code: "RATE_LIMITED", message: "Too many requests" }]);
-  });
-
-  it("rejects streamTurn on the TTS provider", async () => {
-    const driver = createGeminiTtsProviderDriver();
-    const instance = driver.create({
-      instanceId: "tts",
-      timeoutMs: 10_000,
-      config: { apiKey: "k", defaultVoice: "Kore", apiVersion: "v1beta" },
-    });
-    const events = [];
-    for await (const event of instance.streamTurn({
-      wrappedPrompt: "hi",
-      profileDir: "/tmp",
-      timeoutMs: 1000,
-      maxOutputChars: 1000,
-      signal: new AbortController().signal,
-    })) {
-      events.push(event);
-    }
-    expect(events).toEqual([
-      {
-        type: "error",
-        code: "PROVIDER_ERROR",
-        message: "Provider 'tts' only supports /v1/audio/speech",
-      },
-    ]);
+    expect(connRefused).toHaveLength(1);
+    expect(connRefused[0]).toMatchObject({ type: "error", code: "UNAVAILABLE" });
   });
 });

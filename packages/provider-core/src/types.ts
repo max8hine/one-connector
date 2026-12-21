@@ -1,5 +1,4 @@
 import type {
-  GeminiTtsVoice,
   ImageAspectRatio,
   ImageContentType,
   ImageGenerateErrorCode,
@@ -9,6 +8,7 @@ import type {
   ProviderStatusSnapshot,
   StreamErrorCode,
   TtsErrorCode,
+  TtsVoice,
   Usage,
 } from "@one-connector/contracts";
 import type { ZodType, ZodTypeDef } from "zod";
@@ -74,8 +74,7 @@ export type ProviderTurnEvent =
 
 export interface ProviderTtsInput {
   readonly text: string;
-  readonly voice: GeminiTtsVoice;
-  readonly style?: string;
+  readonly voice: TtsVoice;
   readonly timeoutMs: number;
   readonly signal: AbortSignal;
 }

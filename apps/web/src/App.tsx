@@ -61,6 +61,7 @@ import { PlaygroundDrawer } from "./components/PlaygroundDrawer";
 import { SessionCard } from "./components/SessionCard";
 import { SessionTranscriptDrawer } from "./components/SessionTranscriptDrawer";
 import { TimeSeriesCharts } from "./components/TimeSeriesCharts";
+import { TtsSessionDetailDrawer } from "./components/TtsSessionDetailDrawer";
 import { formatClockTime, formatDurationMs, formatTokens, formatUptime, shortId } from "./format";
 
 function SourceBadge({
@@ -312,6 +313,12 @@ export function App() {
 
     return unsubscribe;
   }, [windowRange]);
+
+  const selectedDetailSession = useMemo(
+    () => sessions.find((s) => s.session_id === transcriptSessionId) ?? null,
+    [sessions, transcriptSessionId],
+  );
+  const isTtsDetailOpen = selectedDetailSession?.provider_instance_id === "tts";
 
   const availableSources = useMemo(() => {
     const set = new Set<string>();
@@ -1119,24 +1126,39 @@ export function App() {
         onSessionResolved={(sid) => setSelectedSessionId(sid)}
       />
 
-      <SessionTranscriptDrawer
-        sessionId={transcriptSessionId}
-        onClose={() => setTranscriptSessionId(null)}
-        onOpenPlayground={(sid) => {
-          const matched = sessions.find((s) => s.session_id === sid);
-          setPlaygroundSessionPrefill(sid);
-          setPlaygroundProviderPrefill(matched?.provider_instance_id ?? "");
-          setPlaygroundOpen(true);
-        }}
-        onDeleted={(sid) => {
-          setSessions((prev) => prev.filter((s) => s.session_id !== sid));
-          if (selectedSessionId === sid) {
-            setSelectedSessionId(null);
-            setSelectedLogId(null);
-          }
-          void refreshData();
-        }}
-      />
+      {isTtsDetailOpen ? (
+        <TtsSessionDetailDrawer
+          sessionId={transcriptSessionId}
+          onClose={() => setTranscriptSessionId(null)}
+          onDeleted={(sid) => {
+            setSessions((prev) => prev.filter((s) => s.session_id !== sid));
+            if (selectedSessionId === sid) {
+              setSelectedSessionId(null);
+              setSelectedLogId(null);
+            }
+            void refreshData();
+          }}
+        />
+      ) : (
+        <SessionTranscriptDrawer
+          sessionId={transcriptSessionId}
+          onClose={() => setTranscriptSessionId(null)}
+          onOpenPlayground={(sid) => {
+            const matched = sessions.find((s) => s.session_id === sid);
+            setPlaygroundSessionPrefill(sid);
+            setPlaygroundProviderPrefill(matched?.provider_instance_id ?? "");
+            setPlaygroundOpen(true);
+          }}
+          onDeleted={(sid) => {
+            setSessions((prev) => prev.filter((s) => s.session_id !== sid));
+            if (selectedSessionId === sid) {
+              setSelectedSessionId(null);
+              setSelectedLogId(null);
+            }
+            void refreshData();
+          }}
+        />
+      )}
     </div>
   );
 }

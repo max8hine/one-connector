@@ -1,13 +1,16 @@
 import path from "node:path";
 import {
-  GeminiTtsVoiceSchema,
   HARD_MAX_USER_PROMPT_CHARS,
   MAX_USER_PROMPT_CHARS,
+  TTS_DEFAULT_MODEL,
+  TTS_DEFAULT_OLLAMA_BASE_URL,
   TTS_DEFAULT_VOICE,
   TTS_HARD_MAX_INPUT_CHARS,
   TTS_MAX_INPUT_CHARS,
+  TTS_VOICES,
+  TtsVoiceSchema,
   type AlertChannelFormat,
-  type GeminiTtsVoice,
+  type TtsVoice,
 } from "@one-connector/contracts";
 import { type AgyEffort, AgyEffortSchema } from "@one-connector/provider-antigravity";
 
@@ -81,9 +84,10 @@ export interface ConnectorConfig {
   readonly claudeAllowedModels?: readonly string[];
   readonly claudeHome?: string;
   readonly enableTtsProvider?: boolean;
-  readonly geminiApiKey?: string;
-  readonly ttsDefaultVoice?: GeminiTtsVoice;
-  readonly ttsVoiceAliasMap?: Readonly<Record<string, GeminiTtsVoice>>;
+  readonly ollamaBaseUrl?: string;
+  readonly ollamaTtsModel?: string;
+  readonly ttsDefaultVoice?: TtsVoice;
+  readonly ttsVoiceAliasMap?: Readonly<Record<string, TtsVoice>>;
   readonly ttsMaxConcurrentJobs?: number;
   readonly ttsTimeoutMs?: number;
   readonly ttsMaxInputChars?: number;
@@ -284,33 +288,50 @@ function parseAgyEffort(raw: string | undefined): AgyEffort | undefined {
   return parsed.data;
 }
 
-function parseTtsDefaultVoice(raw: string | undefined): GeminiTtsVoice {
+function parseOllamaBaseUrl(raw: string | undefined): string {
+  const trimmed = raw?.trim();
+  if (!trimmed) return TTS_DEFAULT_OLLAMA_BASE_URL;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error(`Invalid OLLAMA_BASE_URL (${trimmed}): must be a valid http(s) URL`);
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error(
+      `Invalid OLLAMA_BASE_URL protocol (${parsed.protocol}): must be http or https`,
+    );
+  }
+  return trimmed.replace(/\/+$/, "");
+}
+
+function parseTtsDefaultVoice(raw: string | undefined): TtsVoice {
   const trimmed = raw?.trim();
   if (!trimmed) return TTS_DEFAULT_VOICE;
-  const parsed = GeminiTtsVoiceSchema.safeParse(trimmed);
+  const parsed = TtsVoiceSchema.safeParse(trimmed);
   if (!parsed.success) {
     throw new Error(
-      `Invalid TTS_DEFAULT_VOICE (${trimmed}): must be one of the 30 prebuilt Gemini TTS voices`,
+      `Invalid TTS_DEFAULT_VOICE (${trimmed}): must be one of ${TTS_VOICES.join(", ")}`,
     );
   }
   return parsed.data;
 }
 
-function parseTtsVoiceAliasMap(raw: string | undefined): Record<string, GeminiTtsVoice> {
+function parseTtsVoiceAliasMap(raw: string | undefined): Record<string, TtsVoice> {
   if (!raw || raw.trim().length === 0) return {};
   const parsed: unknown = JSON.parse(raw);
   if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
     throw new Error(
-      "TTS_VOICE_ALIAS_MAP must be a JSON object mapping alias names to valid Gemini TTS voices",
+      `TTS_VOICE_ALIAS_MAP must be a JSON object mapping alias names to valid TTS voices (${TTS_VOICES.join(", ")})`,
     );
   }
-  const result: Record<string, GeminiTtsVoice> = {};
+  const result: Record<string, TtsVoice> = {};
   for (const [alias, target] of Object.entries(parsed)) {
     const cleanAlias = alias.trim();
-    const parsedTarget = GeminiTtsVoiceSchema.safeParse(target);
+    const parsedTarget = TtsVoiceSchema.safeParse(target);
     if (!cleanAlias || !parsedTarget.success) {
       throw new Error(
-        `Invalid TTS_VOICE_ALIAS_MAP[${alias}]: target must be one of the 30 prebuilt Gemini TTS voices`,
+        `Invalid TTS_VOICE_ALIAS_MAP[${alias}]: target must be one of ${TTS_VOICES.join(", ")}`,
       );
     }
     result[cleanAlias] = parsedTarget.data;
@@ -349,10 +370,9 @@ export function loadConfig(
   const claudeAllowedModels = parseAllowedModels(env.CLAUDE_ALLOWED_MODELS);
   const rawClaudeHome = env.CLAUDE_HOME?.trim();
   const claudeHome = rawClaudeHome ? path.resolve(repoRoot, rawClaudeHome) : undefined;
-  const geminiApiKey = env.GEMINI_API_KEY?.trim() || undefined;
-  const rawEnableTts = env.ENABLE_TTS_PROVIDER?.trim().toLowerCase();
-  const enableTtsProvider =
-    rawEnableTts === "false" ? false : rawEnableTts === "true" || Boolean(geminiApiKey);
+  const enableTtsProvider = env.ENABLE_TTS_PROVIDER?.trim().toLowerCase() === "true";
+  const ollamaBaseUrl = parseOllamaBaseUrl(env.OLLAMA_BASE_URL);
+  const ollamaTtsModel = env.OLLAMA_TTS_MODEL?.trim() || TTS_DEFAULT_MODEL;
   const ttsDefaultVoice = parseTtsDefaultVoice(env.TTS_DEFAULT_VOICE);
   const ttsVoiceAliasMap = parseTtsVoiceAliasMap(env.TTS_VOICE_ALIAS_MAP);
   const ttsMaxConcurrentJobs = parseIntEnv(
@@ -461,7 +481,8 @@ export function loadConfig(
     claudeAllowedModels,
     claudeHome,
     enableTtsProvider,
-    geminiApiKey,
+    ollamaBaseUrl,
+    ollamaTtsModel,
     ttsDefaultVoice,
     ttsVoiceAliasMap,
     ttsMaxConcurrentJobs,
