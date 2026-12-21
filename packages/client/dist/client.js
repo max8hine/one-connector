@@ -223,7 +223,8 @@ export class OneConnectorClient {
         });
     }
     async streamChat(options) {
-        const recover = options.recoverOnDisconnect !== false;
+        const isStateless = options.store === false;
+        const recover = !isStateless && options.recoverOnDisconnect !== false;
         let activeSessionId = options.sessionId;
         let collectedText = "";
         let usage;
@@ -240,6 +241,7 @@ export class OneConnectorClient {
                 model: options.model ?? this.#defaultModel,
                 messages: [{ role: "user", content: options.userPrompt }],
                 stream: true,
+                ...(isStateless ? { store: false } : {}),
                 ...(options.includeUsage ? { stream_options: { include_usage: true } } : {}),
             }),
         });
@@ -251,7 +253,7 @@ export class OneConnectorClient {
             throw error;
         }
         const returnedSessionId = res.headers.get("X-Session-Id")?.trim();
-        if (returnedSessionId) {
+        if (!isStateless && returnedSessionId) {
             activeSessionId = returnedSessionId;
             options.onSessionId?.(returnedSessionId);
         }
@@ -297,6 +299,14 @@ export class OneConnectorClient {
         }
         if (!sawFinish && recover && activeSessionId && !options.signal?.aborted) {
             return this.#recoverTurnByPolling(activeSessionId, collectedText, options);
+        }
+        if (isStateless) {
+            options.onDone?.(usage);
+            return {
+                text: collectedText,
+                usage,
+                recovered: false,
+            };
         }
         if (!activeSessionId) {
             throw new OneConnectorError("Stream completed without X-Session-Id header", {

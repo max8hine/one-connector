@@ -11,6 +11,7 @@ import {
   type OneConnectorClientOptions,
   type OpenAIChatCompletionChunk,
   type OpenAIErrorBody,
+  type StatelessStreamChatResult,
   type StreamChatOptions,
   type StreamChatResult,
   type Usage,
@@ -298,8 +299,16 @@ export class OneConnectorClient {
     });
   }
 
-  async streamChat(options: StreamChatOptions): Promise<StreamChatResult> {
-    const recover = options.recoverOnDisconnect !== false;
+  streamChat(
+    options: StreamChatOptions & { readonly store: false },
+  ): Promise<StatelessStreamChatResult>;
+  streamChat(options: StreamChatOptions & { readonly store?: true }): Promise<StreamChatResult>;
+  streamChat(options: StreamChatOptions): Promise<StreamChatResult | StatelessStreamChatResult>;
+  async streamChat(
+    options: StreamChatOptions,
+  ): Promise<StreamChatResult | StatelessStreamChatResult> {
+    const isStateless = options.store === false;
+    const recover = !isStateless && options.recoverOnDisconnect !== false;
     let activeSessionId = options.sessionId;
     let collectedText = "";
     let usage: Usage | undefined;
@@ -318,6 +327,7 @@ export class OneConnectorClient {
         model: options.model ?? this.#defaultModel,
         messages: [{ role: "user", content: options.userPrompt }],
         stream: true,
+        ...(isStateless ? { store: false } : {}),
         ...(options.includeUsage ? { stream_options: { include_usage: true } } : {}),
       }),
     });
@@ -331,7 +341,7 @@ export class OneConnectorClient {
     }
 
     const returnedSessionId = res.headers.get("X-Session-Id")?.trim();
-    if (returnedSessionId) {
+    if (!isStateless && returnedSessionId) {
       activeSessionId = returnedSessionId;
       options.onSessionId?.(returnedSessionId);
     }
@@ -384,6 +394,15 @@ export class OneConnectorClient {
 
     if (!sawFinish && recover && activeSessionId && !options.signal?.aborted) {
       return this.#recoverTurnByPolling(activeSessionId, collectedText, options);
+    }
+
+    if (isStateless) {
+      options.onDone?.(usage);
+      return {
+        text: collectedText,
+        usage,
+        recovered: false,
+      };
     }
 
     if (!activeSessionId) {

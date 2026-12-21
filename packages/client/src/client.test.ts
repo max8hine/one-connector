@@ -214,6 +214,68 @@ describe("OneConnectorClient", () => {
       deleted: true,
     });
   });
+
+  it("supports stateless streamChat({ store: false }) without X-Session-Id or recovery polling", async () => {
+    let sentBody: Record<string, unknown> | undefined;
+    let pollCalled = false;
+    let sawSessionId = false;
+    let doneCalled = false;
+
+    const client = new OneConnectorClient({
+      baseUrl: "http://127.0.0.1:4310",
+      defaultModel: "mock",
+      fetchImpl: async (url, init) => {
+        const u = typeof url === "string" ? url : url instanceof URL ? url.href : url.url;
+        if (u.includes("/v1/conversations")) {
+          pollCalled = true;
+          throw new Error("Should not poll conversations in stateless mode");
+        }
+        sentBody =
+          typeof init?.body === "string"
+            ? (JSON.parse(init.body) as Record<string, unknown>)
+            : undefined;
+        return new Response(
+          chunkedStream([
+            'data: {"id":"c3","object":"chat.completion.chunk","created":1,"model":"mock","choices":[{"index":0,"delta":{"role":"assistant","content":"Verse reflection"},"logprobs":null,"finish_reason":null}]}\n\n',
+            'data: {"id":"c3","object":"chat.completion.chunk","created":1,"model":"mock","choices":[{"index":0,"delta":{},"logprobs":null,"finish_reason":"stop"}]}\n\n',
+            "data: [DONE]\n\n",
+          ]),
+          {
+            status: 200,
+            headers: {
+              "Content-Type": "text/event-stream",
+            },
+          },
+        );
+      },
+    });
+
+    const result = await client.streamChat({
+      userPrompt: "Explain Luke 1:49",
+      store: false,
+      onSessionId: () => {
+        sawSessionId = true;
+      },
+      onDone: () => {
+        doneCalled = true;
+      },
+    });
+
+    expect(sentBody).toEqual({
+      model: "mock",
+      messages: [{ role: "user", content: "Explain Luke 1:49" }],
+      stream: true,
+      store: false,
+    });
+    expect(sawSessionId).toBe(false);
+    expect(pollCalled).toBe(false);
+    expect(doneCalled).toBe(true);
+    expect(result).toEqual({
+      text: "Verse reflection",
+      usage: undefined,
+      recovered: false,
+    });
+  });
 });
 
 describe("createOneConnectorProxyHandler", () => {

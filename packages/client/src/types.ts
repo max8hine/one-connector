@@ -115,6 +115,7 @@ export interface StreamChatOptions extends ActorContext {
   readonly userPrompt: string;
   readonly model?: string;
   readonly sessionId?: string;
+  readonly store?: boolean;
   readonly includeUsage?: boolean;
   readonly signal?: AbortSignal;
   readonly recoverOnDisconnect?: boolean;
@@ -129,6 +130,13 @@ export interface StreamChatResult {
   readonly text: string;
   readonly usage?: Usage;
   readonly recovered: boolean;
+}
+
+export interface StatelessStreamChatResult {
+  readonly sessionId?: undefined;
+  readonly text: string;
+  readonly usage?: Usage;
+  readonly recovered: false;
 }
 
 export class OneConnectorError extends Error {

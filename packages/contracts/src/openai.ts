@@ -38,6 +38,7 @@ export const OpenAIChatCompletionRequestSchema = z.object({
   messages: z.array(OpenAIChatMessageSchema).min(1, "messages must contain at least one message"),
   stream: z.boolean().optional().default(false),
   stream_options: OpenAIStreamOptionsSchema.optional(),
+  store: z.boolean().optional(),
   user: z.string().trim().max(128).optional(),
   n: z.number().int().min(1).optional(),
   max_tokens: z.number().int().positive().optional(),

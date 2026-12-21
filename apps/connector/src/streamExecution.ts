@@ -7,7 +7,6 @@ import {
   type RequestStatus,
   type SourceType,
   type StreamErrorCode,
-  type StreamEvent,
   type Usage,
 } from "@one-connector/contracts";
 import {
@@ -150,7 +149,26 @@ export class DetachedSseRelay {
   }
 }
 
+export type TurnEvent =
+  | {
+      readonly type: "meta";
+      readonly requestId: string;
+      readonly sessionId?: string;
+      readonly provider: string;
+      readonly title?: string;
+    }
+  | { readonly type: "delta"; readonly text: string }
+  | {
+      readonly type: "done";
+      readonly sessionId?: string;
+      readonly title?: string;
+      readonly followUps?: readonly string[];
+      readonly usage?: Usage;
+    }
+  | { readonly type: "error"; readonly code: StreamErrorCode; readonly message: string };
+
 export type StartTurnErrorCode =
+  | "INVALID_REQUEST"
   | "PROFILE_NOT_FOUND"
   | "SYSTEM_CONTEXT_NOT_ALLOWED"
   | "UNKNOWN_PROVIDER"
@@ -169,7 +187,7 @@ export interface StartTurnFailure {
 
 export interface TurnCompletionResult {
   readonly status: RequestStatus;
-  readonly sessionId: string;
+  readonly sessionId: string | null;
   readonly assistantResponse: string;
   readonly title?: string;
   readonly followUps?: readonly string[];
@@ -180,7 +198,7 @@ export interface TurnCompletionResult {
 
 export interface StartTurnSuccess {
   readonly ok: true;
-  readonly sessionId: string;
+  readonly sessionId: string | null;
   readonly providerInstanceId: string;
   readonly effectiveModel?: string;
   readonly completion: Promise<TurnCompletionResult>;
@@ -198,10 +216,11 @@ export interface StartConnectorTurnParams {
   readonly userPrompt: string;
   readonly promptPreview?: string;
   readonly sessionId?: string;
+  readonly store?: boolean;
   readonly generateTitle?: boolean;
   readonly generateFollowUps?: boolean;
   readonly hasSystemContext?: boolean;
-  readonly onEvent?: (event: StreamEvent) => void;
+  readonly onEvent?: (event: TurnEvent) => void;
   readonly onFinish?: () => void;
 }
 
@@ -254,6 +273,17 @@ export function startConnectorTurn(
     };
   }
 
+  if (params.store === false && params.sessionId) {
+    return {
+      ok: false,
+      status: 400,
+      code: "INVALID_REQUEST",
+      message: "store: false cannot be combined with sessionId / X-Session-Id",
+    };
+  }
+
+  const persistSession = params.store !== false;
+
   const instance = deps.registry.getInstance(params.providerInstanceId);
   if (!instance) {
     return {
@@ -273,107 +303,116 @@ export function startConnectorTurn(
     };
   }
 
-  let session;
-  try {
-    session = deps.db.resolveOrCreateSession({
-      requestedSessionId: params.sessionId,
-      fallbackSessionId: crypto.randomUUID(),
-      sourceId: params.sourceId,
-      actorKey: params.actorKey,
-      providerInstanceId: instance.instanceId,
-    });
-  } catch (error) {
-    if (error instanceof SessionNotFoundError) {
-      const notFoundRow = deps.db.insertRequestLog({
-        id: params.requestId,
+  let session: {
+    readonly sessionId: string;
+    readonly providerConversationId: string | null;
+    readonly title: string | null;
+  } | null = null;
+
+  if (persistSession) {
+    try {
+      session = deps.db.resolveOrCreateSession({
+        requestedSessionId: params.sessionId,
+        fallbackSessionId: crypto.randomUUID(),
         sourceId: params.sourceId,
-        sourceType: params.sourceType,
-        sourceFeature: params.sourceFeature,
         actorKey: params.actorKey,
         providerInstanceId: instance.instanceId,
-        sessionId: params.sessionId ?? null,
-        status: "error",
-        durationMs: 0,
-        promptPreview,
-        errorMessage: error.message,
       });
-      deps.jobManager.publishLogCreated(notFoundRow);
-      return {
-        ok: false,
-        status: 404,
-        code: "SESSION_NOT_FOUND",
-        message: error.message,
-      };
-    }
-    if (error instanceof SessionScopeMismatchError) {
-      if (params.sourceType === "tunnel") {
-        deps.securityGuard?.recordSessionHijack({
+    } catch (error) {
+      if (error instanceof SessionNotFoundError) {
+        const notFoundRow = deps.db.insertRequestLog({
+          id: params.requestId,
           sourceId: params.sourceId,
+          sourceType: params.sourceType,
+          sourceFeature: params.sourceFeature,
           actorKey: params.actorKey,
-          requestId: params.requestId,
-          sessionId: params.sessionId ?? "",
+          providerInstanceId: instance.instanceId,
+          sessionId: params.sessionId ?? null,
+          status: "error",
+          durationMs: 0,
+          promptPreview,
+          errorMessage: error.message,
         });
+        deps.jobManager.publishLogCreated(notFoundRow);
+        return {
+          ok: false,
+          status: 404,
+          code: "SESSION_NOT_FOUND",
+          message: error.message,
+        };
       }
-      const blockedRow = deps.db.insertRequestLog({
+      if (error instanceof SessionScopeMismatchError) {
+        if (params.sourceType === "tunnel") {
+          deps.securityGuard?.recordSessionHijack({
+            sourceId: params.sourceId,
+            actorKey: params.actorKey,
+            requestId: params.requestId,
+            sessionId: params.sessionId ?? "",
+          });
+        }
+        const blockedRow = deps.db.insertRequestLog({
+          id: params.requestId,
+          sourceId: params.sourceId,
+          sourceType: params.sourceType,
+          sourceFeature: params.sourceFeature,
+          actorKey: params.actorKey,
+          providerInstanceId: instance.instanceId,
+          sessionId: params.sessionId ?? null,
+          status: "blocked",
+          durationMs: 0,
+          promptPreview,
+          errorMessage: error.message,
+        });
+        deps.jobManager.publishLogCreated(blockedRow);
+        return {
+          ok: false,
+          status: 403,
+          code: "SESSION_SCOPE_MISMATCH",
+          message: error.message,
+        };
+      }
+      throw error;
+    }
+
+    if (!params.sessionId && deps.config.maxSessionsPerUser > 0) {
+      const evicted = deps.db.evictExcessUserSessions({
+        sourceId: params.sourceId,
+        actorKey: params.actorKey,
+        maxSessions: deps.config.maxSessionsPerUser,
+        excludeSessionIds: [...deps.jobManager.getActiveSessionIds(), session.sessionId],
+      });
+      if (evicted.length > 0) {
+        void deleteProviderConversations(deps.registry, evicted);
+      }
+    }
+
+    if (deps.jobManager.hasActiveJobForSession(session.sessionId)) {
+      const busyRow = deps.db.insertRequestLog({
         id: params.requestId,
         sourceId: params.sourceId,
         sourceType: params.sourceType,
         sourceFeature: params.sourceFeature,
         actorKey: params.actorKey,
         providerInstanceId: instance.instanceId,
-        sessionId: params.sessionId ?? null,
-        status: "blocked",
+        sessionId: session.sessionId,
+        providerConversationId: session.providerConversationId,
+        status: "busy",
         durationMs: 0,
         promptPreview,
-        errorMessage: error.message,
+        errorMessage: "Another turn is currently in progress for this session",
       });
-      deps.jobManager.publishLogCreated(blockedRow);
+      deps.jobManager.publishLogCreated(busyRow);
+
       return {
         ok: false,
-        status: 403,
-        code: "SESSION_SCOPE_MISMATCH",
-        message: error.message,
+        status: 409,
+        code: "SESSION_BUSY",
+        message: "Another turn is currently in progress for this session.",
       };
     }
-    throw error;
   }
 
-  if (!params.sessionId && deps.config.maxSessionsPerUser > 0) {
-    const evicted = deps.db.evictExcessUserSessions({
-      sourceId: params.sourceId,
-      actorKey: params.actorKey,
-      maxSessions: deps.config.maxSessionsPerUser,
-      excludeSessionIds: [...deps.jobManager.getActiveSessionIds(), session.sessionId],
-    });
-    if (evicted.length > 0) {
-      void deleteProviderConversations(deps.registry, evicted);
-    }
-  }
-
-  if (deps.jobManager.hasActiveJobForSession(session.sessionId)) {
-    const busyRow = deps.db.insertRequestLog({
-      id: params.requestId,
-      sourceId: params.sourceId,
-      sourceType: params.sourceType,
-      sourceFeature: params.sourceFeature,
-      actorKey: params.actorKey,
-      providerInstanceId: instance.instanceId,
-      sessionId: session.sessionId,
-      providerConversationId: session.providerConversationId,
-      status: "busy",
-      durationMs: 0,
-      promptPreview,
-      errorMessage: "Another turn is currently in progress for this session",
-    });
-    deps.jobManager.publishLogCreated(busyRow);
-
-    return {
-      ok: false,
-      status: 409,
-      code: "SESSION_BUSY",
-      message: "Another turn is currently in progress for this session.",
-    };
-  }
+  const sessionId = session?.sessionId ?? null;
 
   const jobHandle = deps.jobManager.tryAcquire({
     id: params.requestId,
@@ -381,7 +420,7 @@ export function startConnectorTurn(
     sourceType: params.sourceType,
     sourceFeature: params.sourceFeature,
     providerInstanceId: instance.instanceId,
-    sessionId: session.sessionId,
+    sessionId,
     maxDurationMs: deps.config.defaultTurnTimeoutMs,
   });
 
@@ -393,8 +432,8 @@ export function startConnectorTurn(
       sourceFeature: params.sourceFeature,
       actorKey: params.actorKey,
       providerInstanceId: instance.instanceId,
-      sessionId: session.sessionId,
-      providerConversationId: session.providerConversationId,
+      sessionId,
+      providerConversationId: session?.providerConversationId ?? null,
       status: "busy",
       durationMs: 0,
       promptPreview,
@@ -410,16 +449,19 @@ export function startConnectorTurn(
     };
   }
 
-  const turnId = crypto.randomUUID();
-  deps.db.insertSessionTurn({
-    id: turnId,
-    sessionId: session.sessionId,
-    requestId: params.requestId,
-    userPrompt: params.userPrompt,
-    assistantResponse: null,
-    status: "running",
-  });
-  jobHandle.setLiveTurn(turnId);
+  let turnId: string | null = null;
+  if (sessionId) {
+    turnId = crypto.randomUUID();
+    deps.db.insertSessionTurn({
+      id: turnId,
+      sessionId,
+      requestId: params.requestId,
+      userPrompt: params.userPrompt,
+      assistantResponse: null,
+      status: "running",
+    });
+    jobHandle.setLiveTurn(turnId);
+  }
 
   const wrappedPrompt = wrapUntrustedPrompt(params.userPrompt, {
     generateTitle: params.generateTitle,
@@ -457,16 +499,16 @@ export function startConnectorTurn(
     let errorCode: StreamErrorCode | undefined;
     let errorMessage: string | undefined;
     let stderrTail: string | undefined;
-    let providerConversationId = session.providerConversationId;
+    let providerConversationId = session?.providerConversationId ?? null;
     let assistantResponse = "";
-    let latestTitle: string | undefined = session.title ?? undefined;
+    let latestTitle: string | undefined = session?.title ?? undefined;
     let followUps: string[] | undefined;
 
     try {
       params.onEvent?.({
         type: "meta",
         requestId: params.requestId,
-        sessionId: session.sessionId,
+        ...(sessionId ? { sessionId } : {}),
         provider: instance.instanceId,
         ...(latestTitle ? { title: latestTitle } : {}),
       });
@@ -477,7 +519,7 @@ export function startConnectorTurn(
         wrappedPrompt,
         profileDir: profile.dir,
         settingsPath: profile.settingsPath,
-        providerConversationId: session.providerConversationId ?? undefined,
+        providerConversationId: session?.providerConversationId ?? undefined,
         ...(sourceModel ? { model: sourceModel } : {}),
         timeoutMs: deps.config.defaultTurnTimeoutMs,
         maxOutputChars: deps.config.maxOutputChars,
@@ -486,12 +528,16 @@ export function startConnectorTurn(
       })) {
         if (event.type === "conversation") {
           providerConversationId = event.providerConversationId;
-          deps.db.updateSessionConversationId(session.sessionId, event.providerConversationId);
+          if (sessionId) {
+            deps.db.updateSessionConversationId(sessionId, event.providerConversationId);
+          }
         } else if (event.type === "delta") {
           const visibleText = metadataFilter ? metadataFilter.push(event.text) : event.text;
           if (visibleText.length > 0) {
             assistantResponse += visibleText;
-            jobHandle.appendLiveResponse(visibleText);
+            if (sessionId) {
+              jobHandle.appendLiveResponse(visibleText);
+            }
             params.onEvent?.({ type: "delta", text: visibleText });
           }
         } else if (event.type === "done") {
@@ -499,12 +545,16 @@ export function startConnectorTurn(
             const flushed = metadataFilter.flush();
             if (flushed.trailingText.length > 0) {
               assistantResponse += flushed.trailingText;
-              jobHandle.appendLiveResponse(flushed.trailingText);
+              if (sessionId) {
+                jobHandle.appendLiveResponse(flushed.trailingText);
+              }
               params.onEvent?.({ type: "delta", text: flushed.trailingText });
             }
             if (flushed.title) {
               latestTitle = flushed.title;
-              deps.db.updateSessionTitle(session.sessionId, flushed.title);
+              if (sessionId) {
+                deps.db.updateSessionTitle(sessionId, flushed.title);
+              }
             }
             if (flushed.followUps) {
               followUps = flushed.followUps;
@@ -518,7 +568,7 @@ export function startConnectorTurn(
           terminalJobState = "completed";
           params.onEvent?.({
             type: "done",
-            sessionId: session.sessionId,
+            ...(sessionId ? { sessionId } : {}),
             ...(latestTitle ? { title: latestTitle } : {}),
             ...(followUps ? { followUps } : {}),
             usage: event.usage,
@@ -561,12 +611,14 @@ export function startConnectorTurn(
       );
 
       // Commit final turn & log BEFORE releasing the JobManager slot so polling never sees a gap.
-      deps.db.updateSessionTurn({
-        id: turnId,
-        assistantResponse: assistantResponse.length > 0 ? assistantResponse : null,
-        followUps: finalStatus === "success" ? (followUps ?? null) : null,
-        status: finalStatus,
-      });
+      if (turnId) {
+        deps.db.updateSessionTurn({
+          id: turnId,
+          assistantResponse: assistantResponse.length > 0 ? assistantResponse : null,
+          followUps: finalStatus === "success" ? (followUps ?? null) : null,
+          status: finalStatus,
+        });
+      }
 
       const logRow = deps.db.insertRequestLog({
         id: params.requestId,
@@ -575,7 +627,7 @@ export function startConnectorTurn(
         sourceFeature: params.sourceFeature,
         actorKey: params.actorKey,
         providerInstanceId: instance.instanceId,
-        sessionId: session.sessionId,
+        sessionId,
         providerConversationId,
         status: finalStatus,
         exitCode: exitCode ?? null,
@@ -590,6 +642,16 @@ export function startConnectorTurn(
 
       jobHandle.finish(terminalJobState);
       params.onFinish?.();
+
+      if (!persistSession && providerConversationId) {
+        void deleteProviderConversations(deps.registry, [
+          {
+            sessionId: params.requestId,
+            providerInstanceId: instance.instanceId,
+            providerConversationId,
+          },
+        ]);
+      }
 
       if (params.sourceType === "tunnel") {
         if (finalStatus === "success") {
@@ -615,7 +677,7 @@ export function startConnectorTurn(
 
     return {
       status: finalStatus,
-      sessionId: session.sessionId,
+      sessionId,
       assistantResponse,
       ...(latestTitle ? { title: latestTitle } : {}),
       ...(followUps ? { followUps } : {}),
@@ -632,7 +694,7 @@ export function startConnectorTurn(
 
   return {
     ok: true,
-    sessionId: session.sessionId,
+    sessionId,
     providerInstanceId: instance.instanceId,
     effectiveModel,
     completion,

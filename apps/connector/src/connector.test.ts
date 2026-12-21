@@ -1236,6 +1236,116 @@ describe("apps/connector integration", () => {
     expect(afterDeleteGet.status).toBe(404);
   });
 
+  it("supports stateless store: false completions without polluting conversations, evicting capped sessions, or leaking provider caches", async () => {
+    const fx = setupFixture({ maxSessionsPerUser: 5, maxConcurrentJobs: 4, chunkDelayMs: 0 });
+    cleanups.push(fx.cleanup);
+
+    const headers = {
+      "Content-Type": "application/json",
+      "Cf-Access-Jwt-Assertion": "valid-jwt",
+      "X-End-User-Id": "bible-user",
+      "X-Source-Feature": "daily-verse",
+    };
+
+    // Fill the user's 5-session cap with real conversations.
+    const savedSessionIds: string[] = [];
+    for (let i = 0; i < 5; i++) {
+      const res = await fx.tunnelApp.request("/v1/chat/completions", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          model: "mock",
+          messages: [{ role: "user", content: `Saved chat ${i}` }],
+        }),
+      });
+      expect(res.status).toBe(200);
+      const sid = res.headers.get("X-Session-Id");
+      expect(sid).toBeTruthy();
+      savedSessionIds.push(sid!);
+    }
+
+    const beforeDeletes = fx.deletedConversations.length;
+
+    // Non-streaming stateless completion.
+    const jsonRes = await fx.tunnelApp.request("/v1/chat/completions", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        model: "mock",
+        messages: [{ role: "user", content: "Explain Luke 1:49" }],
+        store: false,
+      }),
+    });
+    expect(jsonRes.status).toBe(200);
+    expect(jsonRes.headers.get("X-Session-Id")).toBeNull();
+    const jsonBody = (await jsonRes.json()) as {
+      choices: Array<{ message: { content: string } }>;
+    };
+    expect(jsonBody.choices[0]?.message.content.length).toBeGreaterThan(0);
+
+    // Streaming stateless completion.
+    const streamRes = await fx.tunnelApp.request("/v1/chat/completions", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        model: "mock",
+        messages: [{ role: "user", content: "Explain Psalm 23:1" }],
+        stream: true,
+        store: false,
+      }),
+    });
+    expect(streamRes.status).toBe(200);
+    expect(streamRes.headers.get("X-Session-Id")).toBeNull();
+    const streamText = await streamRes.text();
+    expect(streamText).toContain("data: [DONE]");
+
+    // Reject store: false combined with X-Session-Id.
+    const conflictRes = await fx.tunnelApp.request("/v1/chat/completions", {
+      method: "POST",
+      headers: { ...headers, "X-Session-Id": savedSessionIds[0]! },
+      body: JSON.stringify({
+        model: "mock",
+        messages: [{ role: "user", content: "Conflicting flags" }],
+        store: false,
+      }),
+    });
+    expect(conflictRes.status).toBe(400);
+    const conflictBody = (await conflictRes.json()) as {
+      error: { type: string; param: string | null; code: string | null };
+    };
+    expect(conflictBody.error.type).toBe("invalid_request_error");
+    expect(conflictBody.error.param).toBe("store");
+
+    // Wait a tick for async fire-and-forget provider cleanup.
+    await new Promise((r) => setTimeout(r, 15));
+
+    // Conversation list still contains ONLY the 5 original real conversations.
+    const listRes = await fx.tunnelApp.request("/v1/conversations?limit=20", {
+      headers: { "Cf-Access-Jwt-Assertion": "valid-jwt", "X-End-User-Id": "bible-user" },
+    });
+    expect(listRes.status).toBe(200);
+    const listBody = (await listRes.json()) as { data: Array<{ id: string }> };
+    const returnedIds = listBody.data.map((c) => c.id);
+    expect(returnedIds).toHaveLength(5);
+    for (const sid of savedSessionIds) {
+      expect(returnedIds).toContain(sid);
+    }
+
+    // Request logs still captured both stateless calls with session_id = null.
+    const logs = fx.db.queryLogs({ limit: 10, offset: 0 });
+    const statelessLogs = logs.filter((l) => l.prompt_preview?.includes("Explain "));
+    expect(statelessLogs).toHaveLength(2);
+    for (const log of statelessLogs) {
+      expect(log.session_id).toBeNull();
+      expect(log.status).toBe("success");
+      expect(log.source_feature).toBe("daily-verse");
+      expect(log.provider_conversation_id).toMatch(/^mock-/);
+    }
+
+    // Provider-side conversation caches were cleaned for both stateless turns.
+    expect(fx.deletedConversations.length).toBe(beforeDeletes + 2);
+  });
+
   it("never evicts an active session when creating newer sessions for the same user", async () => {
     const fx = setupFixture({ maxSessionsPerUser: 2, maxConcurrentJobs: 3, chunkDelayMs: 60 });
     cleanups.push(fx.cleanup);

@@ -637,6 +637,15 @@ export async function handleOpenAIChatCompletions(
     sessionId = parsedSessionId.data;
   }
 
+  if (req.store === false && sessionId) {
+    return respondOpenAIError(c, 400, {
+      message: "store: false cannot be combined with X-Session-Id",
+      type: "invalid_request_error",
+      param: "store",
+      code: "invalid_request",
+    });
+  }
+
   let profile;
   try {
     profile = resolveSourcePolicy(deps.config, source.sourceId, sourceFeature).profile;
@@ -737,6 +746,7 @@ export async function handleOpenAIChatCompletions(
       userPrompt: extracted.userPrompt,
       promptPreview: extracted.promptPreview,
       sessionId,
+      store: req.store,
       hasSystemContext: extracted.hasSystemContext,
       onEvent: (event) => {
         if (event.type === "meta") {
@@ -852,7 +862,9 @@ export async function handleOpenAIChatCompletions(
       return mapStartTurnFailureToOpenAI(c, started);
     }
 
-    c.header("X-Session-Id", started.sessionId);
+    if (started.sessionId) {
+      c.header("X-Session-Id", started.sessionId);
+    }
     c.header("Cache-Control", "no-cache");
     return streamSSE(c, (stream) => relay.pump(stream, requestSignal));
   }
@@ -868,6 +880,7 @@ export async function handleOpenAIChatCompletions(
     userPrompt: extracted.userPrompt,
     promptPreview: extracted.promptPreview,
     sessionId,
+    store: req.store,
     hasSystemContext: extracted.hasSystemContext,
   });
 
@@ -875,7 +888,9 @@ export async function handleOpenAIChatCompletions(
     return mapStartTurnFailureToOpenAI(c, started);
   }
 
-  c.header("X-Session-Id", started.sessionId);
+  if (started.sessionId) {
+    c.header("X-Session-Id", started.sessionId);
+  }
   const result = await started.completion;
 
   if (result.status !== "success") {

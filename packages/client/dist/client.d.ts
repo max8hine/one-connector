@@ -1,4 +1,4 @@
-import { type ActorContext, type Conversation, type ConversationDeleted, type ConversationItemList, type ConversationList, type HealthResponse, type OneConnectorClientOptions, type StreamChatOptions, type StreamChatResult } from "./types.ts";
+import { type ActorContext, type Conversation, type ConversationDeleted, type ConversationItemList, type ConversationList, type HealthResponse, type OneConnectorClientOptions, type StatelessStreamChatResult, type StreamChatOptions, type StreamChatResult } from "./types.ts";
 export declare class OneConnectorClient {
     #private;
     constructor(options: OneConnectorClientOptions);
@@ -24,6 +24,12 @@ export declare class OneConnectorClient {
     deleteConversation(conversationId: string, actor?: ActorContext & {
         readonly signal?: AbortSignal;
     }): Promise<ConversationDeleted>;
-    streamChat(options: StreamChatOptions): Promise<StreamChatResult>;
+    streamChat(options: StreamChatOptions & {
+        readonly store: false;
+    }): Promise<StatelessStreamChatResult>;
+    streamChat(options: StreamChatOptions & {
+        readonly store?: true;
+    }): Promise<StreamChatResult>;
+    streamChat(options: StreamChatOptions): Promise<StreamChatResult | StatelessStreamChatResult>;
 }
 //# sourceMappingURL=client.d.ts.map

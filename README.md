@@ -289,7 +289,8 @@ OpenAI Chat Completions & Models compatibility routed through `SecurityGuard`, f
 - `POST /v1/chat/completions` supports both streaming (`stream: true`, `chat.completion.chunk` SSE ending in `data: [DONE]`, optional `stream_options.include_usage`) and non-streaming JSON responses.
 - Model pinning is fail-closed: only registered chat provider IDs, the caller's pinned model (`SOURCE_MODEL_MAP` / `AGY_DEFAULT_MODEL` / `SOURCE_CLAUDE_MODEL_MAP` / `CLAUDE_DEFAULT_MODEL`), or `default`/`auto` are accepted; unpinned models (including `phonon:40m-en`) return `404 model_not_found`.
 - Custom `system`/`developer` messages, `tools`/`functions`, `n > 1`, and multimodal `image_url` parts are rejected while global profile locking is active. Sampling parameters (`temperature`, `top_p`, `stop`, `max_tokens`, `max_completion_tokens`) are accepted and ignored by headless CLIs.
-- Pass `X-Session-Id: <uuid>` for stateful multi-turn sessions (returned on every completion response).
+- Pass `X-Session-Id: <uuid>` for stateful multi-turn sessions (returned on every stored completion response).
+- Pass `"store": false` for stateless one-shot requests (e.g. Verse of the Day, summaries): skips creating rows in `sessions`/`session_turns`, never appears in `GET /v1/conversations`, never evicts capped user sessions, omits `X-Session-Id`, cleans up the provider-side conversation cache after completion, and still writes `request_logs` with `session_id: null`. Cannot be combined with `X-Session-Id` (`400 invalid_request`).
 
 ### `POST /v1/images/generations`
 
